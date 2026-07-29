@@ -574,6 +574,11 @@ func createSessionTool(command string) (string, string) {
 		tool = "deepseek"
 	case "devin":
 		tool = "devin"
+	case "kiro-cli":
+		tool = "kiro-cli"
+		// Bare `kiro-cli` opens a help/menu screen, so resolve the real
+		// invocation (defaults to `kiro-cli chat`, honors [kiro-cli].command).
+		command = session.GetToolCommand("kiro-cli")
 	default:
 		if toolDef := session.GetToolDef(command); toolDef != nil {
 			tool = command
@@ -797,6 +802,9 @@ func (h *Home) quickCreateSession() tea.Cmd {
 			command = toolDef.Command
 		} else if tool == "cursor" {
 			command = session.GetToolCommand("cursor")
+		} else if tool == "kiro-cli" {
+			// Bare `kiro-cli` is a menu, not an agent.
+			command = session.GetToolCommand("kiro-cli")
 		} else {
 			command = tool
 		}

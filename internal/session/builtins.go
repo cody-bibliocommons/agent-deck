@@ -112,6 +112,13 @@ func builtinTools() []builtinTool {
 		// contain it ("devin-tool", "~/.local/share/devin/...", "devin-cli"),
 		// which are common on machines that have Devin installed.
 		{Name: "devin", Icon: "◇", Color: "purple", detectTokens: []string{"devin"}, commandPosition: true},
+		// Kiro CLI (AWS). The canonical name is the real binary "kiro-cli",
+		// NOT "kiro": runInstalledProbe resolves a built-in by its NAME via
+		// exec.LookPath, and "kiro" is commonly only a shell alias, which
+		// LookPath cannot see. Naming it "kiro" would make
+		// show_only_installed_tools hide it on hosts where it IS installed.
+		// The "kiro" substring is still matched so aliased commands resolve.
+		{Name: "kiro-cli", Icon: "👻", Color: "green", detectSubstrings: []string{"kiro-cli", "kiro"}},
 		{Name: "aider", Icon: "🐚", Color: "red"},
 		{Name: "shell", Icon: "🐚"},
 		{Name: "kimi", Icon: "🌙", Color: "purple", detectTokens: []string{"kimi"}, executableOnly: true},

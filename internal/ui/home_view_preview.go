@@ -463,6 +463,13 @@ func (h *Home) renderLaunchingState(inst *session.Instance, width int, startTime
 		} else {
 			toolDesc = "Starting Cursor Agent..."
 		}
+	case "kiro-cli":
+		toolName = "Kiro CLI"
+		if isResuming {
+			toolDesc = "Resuming Kiro CLI session..."
+		} else {
+			toolDesc = "Starting Kiro CLI..."
+		}
 	default:
 		toolName = "Shell"
 		if isResuming {

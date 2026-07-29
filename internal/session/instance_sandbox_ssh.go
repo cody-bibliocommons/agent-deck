@@ -160,6 +160,7 @@ var builtinAgentTools = map[string]bool{
 	"kimi":        true,
 	"crush":       true,
 	"muse":        true,
+	"kiro-cli":    true,
 	// pi and omp (Oh My Pi) launch with the same `<env>; AGENTDECK_... pi
 	// --continue ...` shape; they were left out of this list, so exit_to_shell
 	// silently skipped them (issue #2556).

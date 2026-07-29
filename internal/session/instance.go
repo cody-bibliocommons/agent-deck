@@ -1903,6 +1903,8 @@ func (i *Instance) Start() (startErr error) {
 		// no positional is a usage error dsh rejects before anything could be
 		// delivered (PR #1942 review, P1b/P1c).
 		command = validatedDeepSeekCommand
+	case i.Tool == "kiro-cli":
+		command = i.buildKiroCommand(i.Command, false)
 	default:
 		// Check if this is a custom tool with session resume config
 		if toolDef := GetToolDef(i.Tool); toolDef != nil {
@@ -2372,6 +2374,8 @@ func (i *Instance) StartWithMessage(message string) (startErr error) {
 			break
 		}
 		command, promptEmbeddedInCommand = i.buildDeepSeekCommandWithPrompt(i.Command, message)
+	case i.Tool == "kiro-cli":
+		command = i.buildKiroCommand(i.Command, false)
 	default:
 		// Check if this is a custom tool with session resume config
 		if toolDef := GetToolDef(i.Tool); toolDef != nil {

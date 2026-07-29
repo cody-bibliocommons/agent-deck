@@ -666,6 +666,7 @@ func initStyles() {
 		"opencode": lipgloss.NewStyle().Foreground(ColorText),
 		"crush":    lipgloss.NewStyle().Foreground(ColorPurple),
 		"muse":     lipgloss.NewStyle().Foreground(ColorGreen),
+		"kiro-cli": lipgloss.NewStyle().Foreground(ColorGreen),
 	}
 
 	// DefaultToolStyle

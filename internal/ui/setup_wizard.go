@@ -73,7 +73,7 @@ func NewSetupWizard() *SetupWizard {
 		visible:             false,
 		complete:            false,
 		currentStep:         0,
-		toolOptions:         []string{"claude", "gemini", "opencode", "opencode2", "codex", "pi", "shell", "copilot", "crush", "muse", "cursor", "hermes", "deepseek", "omp", "antigravity", "kimi", "devin"},
+		toolOptions:         []string{"claude", "gemini", "opencode", "opencode2", "codex", "pi", "shell", "copilot", "crush", "muse", "cursor", "hermes", "deepseek", "omp", "antigravity", "kimi", "devin", "kiro-cli"},
 		selectedTool:        0, // Default to Claude
 		dangerousMode:       false,
 		useDefaultConfigDir: true,
@@ -452,6 +452,7 @@ func (w *SetupWizard) View() string {
 			"shell":       "Shell - No AI tool (plain terminal)",
 			"cursor":      "Cursor Agent - Cursor CLI (agent / cursor agent)",
 			"devin":       "Devin CLI - Cognition's AI software engineer",
+			"kiro-cli":    "Kiro CLI - AWS agentic CLI (kiro-cli chat)",
 		}
 
 		for i, tool := range w.toolOptions {
