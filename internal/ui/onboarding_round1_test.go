@@ -251,14 +251,16 @@ func TestOnboardingRound1_FirstSessionFormIsShort(t *testing.T) {
 	if !h.newDialog.IsVisible() {
 		t.Fatal("precondition: the form is open")
 	}
-	h.newDialog.SetSize(80, 24)
+	// 80x25 rather than upstream's 80x24: this fork's kiro-cli is the 17th
+	// agent, which wraps the Agent picker onto a fifth row.
+	h.newDialog.SetSize(80, 25)
 	form := stripAnsi(h.newDialog.View())
 	for _, hidden := range []string{"Model ID", "Reasoning effort", "Claude Options", "Skip permissions"} {
 		if strings.Contains(form, hidden) {
 			t.Fatalf("first-session form shows %q before More options:\n%s", hidden, form)
 		}
 	}
-	// At 80x24 everything up to More options is on screen.
+	// At 80x25 everything up to More options is on screen.
 	for _, want := range []string{"Name:", "Agent:", "Path:", "Show me when Claude", "More options", "←→ agent"} {
 		if !strings.Contains(form, want) {
 			t.Fatalf("first-session form lacks %q:\n%s", want, form)

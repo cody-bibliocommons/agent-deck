@@ -749,6 +749,8 @@ func paletteColor(value string) (lipgloss.Color, bool) {
 		return ColorPurple, true
 	case "cyan":
 		return ColorCyan, true
+	case "green":
+		return ColorGreen, true
 	case "accent":
 		return ColorAccent, true
 	case "yellow":
