@@ -21,6 +21,9 @@ type hermesHookControl struct {
 	Generation            string `json:"generation"`
 	NextSequence          uint64 `json:"next_sequence"`
 	InitialMessagePending bool   `json:"initial_message_pending,omitempty"`
+	// CwdRoots are the entry's directories as its hook sees them; the hook
+	// handler records an own-session id only from an event inside them.
+	CwdRoots []string `json:"cwd_roots,omitempty"`
 }
 type hermesHookSeed struct {
 	Status                string `json:"status"`
@@ -134,7 +137,7 @@ func (i *Instance) seedHermesHookGeneration(status string, pending bool) (string
 	}
 	// The control rename is the invalidation boundary. The seed is already
 	// durable and both possible writer scopes are locked when it becomes live.
-	if err := atomicHermesJSON(filepath.Join(scope, i.ID+".generation.json"), hermesHookControl{Generation: generation, InitialMessagePending: pending}); err != nil {
+	if err := atomicHermesJSON(filepath.Join(scope, i.ID+".generation.json"), hermesHookControl{Generation: generation, InitialMessagePending: pending, CwdRoots: i.hermesCwdRoots()}); err != nil {
 		return "", err
 	}
 	// Keep the synchronous status path aligned with the committed seed. The
@@ -184,6 +187,11 @@ func pruneHermesAbandonedScope(instanceID, dir string) {
 	if _, err := os.Stat(filepath.Join(dir, instanceID+".generation.json")); err == nil {
 		return
 	}
+	// The abandoned scope's own-session records move to the active scope when
+	// that has none (a sandbox toggle must not lose the conversation a later
+	// restart resumes), and are removed otherwise, so they do not outlive the
+	// switch and the sandbox directory can be removed.
+	moveOwnedSessionsFromAbandonedScope(instanceID, dir)
 	lockPath := filepath.Join(dir, instanceID+".lock")
 	f, err := os.OpenFile(lockPath, os.O_RDWR, 0600)
 	if err != nil {
@@ -199,15 +207,6 @@ func pruneHermesAbandonedScope(instanceID, dir string) {
 	if dir != GetHooksDir() {
 		_ = os.Remove(dir)
 	}
-}
-
-func hermesHookArtifactPaths(instanceID string) []string {
-	root := GetHooksDir()
-	var out []string
-	for _, dir := range []string{root, filepath.Join(root, "sandbox", instanceID)} {
-		out = append(out, filepath.Join(dir, instanceID+".json"), filepath.Join(dir, instanceID+".generation.json"))
-	}
-	return out
 }
 
 func (i *Instance) clearHermesHookArtifacts() {
@@ -288,7 +287,7 @@ func captureHermesSessionID(workspace string) string {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), hermesSessionsListTimeout)
 	defer cancel()
-	// #nosec G204 -- bin[0] is the configured/built-in hermes binary (GetToolCommand),
+	// #nosec G204 G702 -- bin[0] is the configured/built-in hermes binary (GetToolCommand),
 	// not runtime user input; args are fixed subcommand literals plus workspace, a
 	// filesystem path passed as an argv element (no shell), so no injection surface.
 	cmd := exec.CommandContext(ctx, bin[0], args...)
@@ -329,16 +328,6 @@ func (o *HermesOptions) ToArgs() []string {
 	return args
 }
 
-// NewHermesOptions creates HermesOptions with defaults from config.
-func NewHermesOptions(config *UserConfig) *HermesOptions {
-	opts := &HermesOptions{}
-	if config != nil && config.Hermes.YoloMode {
-		yolo := true
-		opts.YoloMode = &yolo
-	}
-	return opts
-}
-
 // UnmarshalHermesOptions deserializes HermesOptions from JSON wrapper.
 func UnmarshalHermesOptions(data json.RawMessage) (*HermesOptions, error) {
 	if len(data) == 0 {
@@ -373,7 +362,7 @@ func (i *Instance) buildHermesCommand(baseCommand string) string {
 
 	envPrefix := i.buildEnvSourceCommand()
 	if i.HermesHookGeneration != "" {
-		envPrefix += "export AGENTDECK_HOOK_GENERATION=" + shellescape.Quote(i.HermesHookGeneration) + "; "
+		envPrefix += "export AGENTDECK_HOOK_GENERATION=" + shellescape.Quote(i.HermesHookGeneration) + " && "
 	}
 
 	// AGENTDECK_* env injection is required for the shell hooks Hermes spawns
@@ -384,10 +373,10 @@ func (i *Instance) buildHermesCommand(baseCommand string) string {
 	// passthrough so those sessions get it too (mirrors buildCodexCommand).
 	// Title is user-editable and could contain shell metacharacters ($(...),
 	// backticks, $VAR — all of which stay live inside %q's double quotes), so
-	// it needs shellescape's single quotes. ID is regex-constrained and Tool
-	// is guaranteed "hermes" by the guard above.
-	agentdeckEnvPrefix := fmt.Sprintf("AGENTDECK_INSTANCE_ID=%s AGENTDECK_TITLE=%s AGENTDECK_TOOL=%s AGENTDECK_PROFILE=%s ",
-		i.ID, shellescape.Quote(i.Title), i.Tool, shellescape.Quote(sessionProfileEnvValue()))
+	// it needs shellescape's single quotes. ID is quoted as well (it is loaded
+	// from stored state without a charset check); Tool is guaranteed "hermes"
+	// by the guard above.
+	agentdeckEnvPrefix := i.agentDeckEnvAssignments(i.Tool)
 	envPrefix += agentdeckEnvPrefix
 
 	// Passthrough: custom command from CLI (not the bare name)
@@ -397,10 +386,10 @@ func (i *Instance) buildHermesCommand(baseCommand string) string {
 
 	cmd := GetToolCommand("hermes")
 
-	// Resume the captured hermes session when known. Hermes mints a fresh ID per
-	// launch and never exports it, so HermesSessionID is captured from
-	// `hermes sessions list` at restart time (see Instance.Restart). Empty on a
-	// first launch or an intentional fresh restart, which starts a new session.
+	// Resume this entry's own hermes session when known. HermesSessionID is
+	// recorded from the entry's own hook events (issue #2582, see
+	// hermes_session_persist.go). Empty on a first launch, an intentional fresh
+	// restart, or when ownership was never established: a new session starts.
 	if i.HermesSessionID != "" {
 		cmd += " --resume " + shellescape.Quote(i.HermesSessionID)
 	}
@@ -440,17 +429,6 @@ func IsHermesGatewayReachable(gatewayURL string) bool {
 	}
 	defer resp.Body.Close()
 	return resp.StatusCode < 500
-}
-
-// HermesSharedWorkspaceDir returns the base directory Hermes uses for
-// shared workspace sessions enabling multi-agent handoff visibility.
-// If the user config specifies a WorkspaceDir, that is used; otherwise
-// it falls back to a platform-appropriate temp directory.
-func HermesSharedWorkspaceDir() string {
-	if config, _ := LoadUserConfig(); config != nil && config.Hermes.WorkspaceDir != "" {
-		return config.Hermes.WorkspaceDir
-	}
-	return filepath.Join(os.TempDir(), "hermes-workspaces")
 }
 
 // hermesDefaultGatewayPort is the port hermes gateway always listens on.
@@ -508,4 +486,29 @@ func GetHermesGatewayURL() string {
 		}
 	}
 	return DiscoverHermesGatewayURL()
+}
+
+// moveOwnedSessionsFromAbandonedScope moves own-session records out of the
+// abandoned scope dir into the other scope, unless that already holds one, in
+// which case the abandoned record is removed.
+func moveOwnedSessionsFromAbandonedScope(instanceID, dir string) {
+	active := GetHooksDir()
+	if filepath.Clean(dir) == filepath.Clean(GetHooksDir()) {
+		active = filepath.Join(GetHooksDir(), "sandbox", instanceID)
+	}
+	for _, suffix := range []string{hermesOwnedSessionSuffix, kimiOwnedSessionSuffix} {
+		src := filepath.Join(dir, instanceID+suffix)
+		if _, err := os.Stat(src); err != nil {
+			continue
+		}
+		dst := filepath.Join(active, instanceID+suffix)
+		if _, err := os.Stat(dst); os.IsNotExist(err) {
+			if err := os.MkdirAll(active, 0700); err == nil && os.Rename(src, dst) == nil {
+				continue
+			}
+		}
+		if _, err := os.Stat(dst); err == nil {
+			_ = os.Remove(src)
+		}
+	}
 }

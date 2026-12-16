@@ -8,22 +8,36 @@ const (
 	ErrCodeForbidden        = "MUTATIONS_DISABLED"
 	ErrCodeCSRF             = "CROSS_ORIGIN_BLOCKED"
 	ErrCodeNotFound         = "NOT_FOUND"
+	ErrCodeAlreadyExists    = "ALREADY_EXISTS"
 	ErrCodeBadRequest       = "INVALID_REQUEST"
 	ErrCodeMethodNotAllowed = "METHOD_NOT_ALLOWED"
 	ErrCodeRateLimited      = "RATE_LIMITED"
 	ErrCodeInternalError    = "INTERNAL_ERROR"
 	ErrCodeNotImplemented   = "NOT_IMPLEMENTED"
 	ErrCodeReadOnly         = "READ_ONLY"
+	ErrCodeFileLinkRefused  = "FILE_LINK_REFUSED"
+	// ErrCodeRecallDisabled: the timeline route while [recall] enabled is
+	// false, the gate `agent-deck recall timeline` applies.
+	ErrCodeRecallDisabled = "RECALL_DISABLED"
+	// ErrCodeResyncRequired: a since/before cursor that no longer describes
+	// the session's transcript; the client reloads without it.
+	ErrCodeResyncRequired = "RESYNC_REQUIRED"
+	// ErrCodeRemoteOffline: a remote route while the fleet scan sees that
+	// remote offline.
+	ErrCodeRemoteOffline = "REMOTE_OFFLINE"
 )
 
 // CreateSessionRequest is the body for POST /api/sessions.
 type CreateSessionRequest struct {
-	Title           string `json:"title"`
-	Tool            string `json:"tool"`
-	ProjectPath     string `json:"projectPath"`
-	GroupPath       string `json:"groupPath,omitempty"`
-	ModelID         string `json:"modelId,omitempty"`
-	ReasoningEffort string `json:"reasoningEffort,omitempty"`
+	Title              string   `json:"title"`
+	Tool               string   `json:"tool"`
+	ProjectPath        string   `json:"projectPath"`
+	CreateDir          bool     `json:"createDir,omitempty"`
+	CreateDirPaths     []string `json:"createDirPaths,omitempty"`
+	GroupPath          string   `json:"groupPath,omitempty"`
+	ModelID            string   `json:"modelId,omitempty"`
+	ReasoningEffort    string   `json:"reasoningEffort,omitempty"`
+	KimiPermissionMode string   `json:"kimiPermissionMode,omitempty"`
 }
 
 // CreateGroupRequest is the body for POST /api/groups.
@@ -32,9 +46,18 @@ type CreateGroupRequest struct {
 	ParentPath string `json:"parentPath,omitempty"`
 }
 
-// RenameGroupRequest is the body for PATCH /api/groups/:path.
-type RenameGroupRequest struct {
+// UpdateGroupRequest is the body for PATCH /api/groups/:path. Both fields are
+// optional, but at least one must be present.
+//
+// Expanded is a pointer for the same reason UpdateSessionRequest's bools are:
+// a missing field must not read as "collapse this group". When both are sent,
+// the handler applies Expanded first — a rename changes the path out from
+// under the collapse write.
+type UpdateGroupRequest struct {
 	Name string `json:"name"`
+	// Expanded persists the group's collapse state so the web sidebar and the
+	// TUI agree. nil leaves it untouched.
+	Expanded *bool `json:"expanded,omitempty"`
 }
 
 // UpdateSessionRequest is the body for PATCH /api/sessions/{id}. Every field
@@ -55,6 +78,22 @@ type UpdateSessionRequest struct {
 	Channels        *string `json:"channels,omitempty"`
 	SkipPermissions *bool   `json:"skipPermissions,omitempty"`
 	AutoMode        *bool   `json:"autoMode,omitempty"`
+}
+
+// MoveSessionRequest is the body for POST /api/sessions/{id}/move (#2368).
+// GroupPath "" or "root" moves the session to the default group.
+type MoveSessionRequest struct {
+	GroupPath string `json:"groupPath"`
+}
+
+// MoveSessionResponse confirms a move. GroupPath is where the session landed
+// (after case-insensitive matching or group creation). RestartRequired is true
+// when the destination group resolves a different Claude config dir, which
+// the running session only picks up on its next restart.
+type MoveSessionResponse struct {
+	SessionID       string `json:"sessionId"`
+	GroupPath       string `json:"groupPath"`
+	RestartRequired bool   `json:"restartRequired"`
 }
 
 // UpdateSessionResponse confirms a PATCH succeeded. RestartRequired is true
@@ -98,6 +137,13 @@ type SettingsResponse struct {
 	ReadOnly     bool   `json:"readOnly"`
 	WebMutations bool   `json:"webMutations"`
 	Version      string `json:"version"`
+	// BuildDate is the build day ("YYYY-MM-DD"), "" when unknown.
+	// LatestVersion is the newest release in the local update-check cache
+	// ("" unknown; the handler never calls the network) and
+	// UpdateAvailable reports that it is newer than Version.
+	BuildDate       string `json:"buildDate"`
+	LatestVersion   string `json:"latestVersion"`
+	UpdateAvailable bool   `json:"updateAvailable"`
 
 	// show_only_installed_tools filter (issue #1259). ToolFilter reports the
 	// flag is on; VisibleTools lists the tool names that resolved on PATH (the
@@ -119,6 +165,33 @@ type SettingsResponse struct {
 	// ConfirmLinkOpen reports whether every other host still confirms.
 	TrustedDomains  []string `json:"trustedDomains"`
 	ConfirmLinkOpen bool     `json:"confirmLinkOpen"`
+	// OSC52Clipboard is the web terminal's OSC 52 clipboard-write policy:
+	// "off", "gesture" or "on" ([web] osc52_clipboard, WUI-1).
+	OSC52Clipboard string `json:"osc52Clipboard"`
+	// FileLinkRoots are the `[web] file_link_roots` directories whose
+	// file:// links open through GET /api/files (issue #2676). Empty means
+	// file links only copy their path.
+	FileLinkRoots []string `json:"fileLinkRoots"`
+	// FileLinkHost is this machine's hostname: a file://<host>/path link
+	// (what `ls --hyperlink` emits) is this machine's file only when the
+	// host matches.
+	FileLinkHost string `json:"fileLinkHost"`
+	// PhoneView is the effective [web] phone_view (or --phone-view). The
+	// page itself carries it too, in index.html's agentdeck-phone-view meta.
+	PhoneView bool `json:"phoneView"`
+
+	// ModelCatalog carries the same model and effort lists the TUI dialog
+	// uses, keyed by picker tool name, so the web dialog shows models the
+	// installed CLI reports (#2388). Tools without a catalog are omitted and
+	// the dialog keeps its built-in list for them.
+	ModelCatalog map[string]ToolModelCatalog `json:"modelCatalog"`
+}
+
+// ToolModelCatalog is one tool's entry in SettingsResponse.ModelCatalog.
+type ToolModelCatalog struct {
+	Models           []string            `json:"models"`
+	ReasoningEfforts []string            `json:"reasoningEfforts"`
+	ModelEfforts     map[string][]string `json:"modelEfforts,omitempty"`
 }
 
 // ProfilesResponse is returned by GET /api/profiles.
@@ -143,12 +216,6 @@ type SSEDeleteEvent struct {
 type SSEGroupEvent struct {
 	EventType string     `json:"eventType"`
 	Group     *MenuGroup `json:"group"`
-}
-
-// SSEGroupDeleteEvent is emitted on group:deleted events.
-type SSEGroupDeleteEvent struct {
-	EventType string `json:"eventType"`
-	Path      string `json:"path"`
 }
 
 // SSECostEvent is emitted on cost:updated events.

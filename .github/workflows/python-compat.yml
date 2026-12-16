@@ -23,16 +23,27 @@ on:
       - 'scripts/watchdog/**'
       - '.github/workflows/python-compat.yml'
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
 jobs:
   bridge-import:
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest now resolves to Ubuntu 26.04, where setup-python
+    # cannot find Python 3.8/3.9 (no x64 builds published for it). 24.04 still
+    # offers every version in the matrix. Revisit when 3.8/3.9 are dropped.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
         python-version: ['3.8', '3.9', '3.10', '3.11', '3.12']
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install runtime deps
@@ -46,15 +57,22 @@ jobs:
       - name: Compatibility test suite
         run: python -m pytest conductor/tests/test_python_compat.py -v
 
+      - name: Stage report tests
+        run: python -m pytest conductor/tests/test_stage_report.py -v
+
   watchdog-tests:
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest now resolves to Ubuntu 26.04, where setup-python
+    # cannot find Python 3.8/3.9 (no x64 builds published for it). 24.04 still
+    # offers every version in the matrix. Revisit when 3.8/3.9 are dropped.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
         python-version: ['3.8', '3.12']
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: ${{ matrix.python-version }}
       - name: Compile-check

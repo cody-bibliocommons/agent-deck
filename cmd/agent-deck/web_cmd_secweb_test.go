@@ -23,7 +23,7 @@ func TestBuildWebServer_RefusesNonLoopbackWithoutToken(t *testing.T) {
 }
 
 func TestBuildWebServer_AllowsNonLoopbackWithToken(t *testing.T) {
-	srv, err := buildWebServer("test-profile", []string{"--listen", "0.0.0.0:0", "--token", "secret"}, nil, noopMutator{})
+	srv, err := buildWebServer("test-profile", []string{"--listen", "0.0.0.0:0", "--token", "secret-6b1f0d9e2c7a4835be90a1f4c2d8e7"}, nil, noopMutator{})
 	if err != nil {
 		t.Fatalf("non-loopback bind with token should be allowed, got %v", err)
 	}
@@ -35,9 +35,25 @@ func TestBuildWebServer_AllowsNonLoopbackWithToken(t *testing.T) {
 	}
 }
 
+func TestBuildWebServer_AllowedHostFlag(t *testing.T) {
+	srv, err := buildWebServer("test-profile", []string{"--listen", "127.0.0.1:8420", "--allowed-host", "proxy.example:443", "--allowed-host", "machine.tailnet.ts.net"}, nil, noopMutator{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, host := range []string{"proxy.example:443", "machine.tailnet.ts.net:8420"} {
+		r := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+		r.Host = host
+		w := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Errorf("%s: got %d", host, w.Code)
+		}
+	}
+}
+
 func TestBuildWebServer_AllowsNonLoopbackWithTokenFile(t *testing.T) {
 	tokenPath := filepath.Join(t.TempDir(), "web-token")
-	if err := os.WriteFile(tokenPath, []byte("secret-from-file\n"), 0o600); err != nil {
+	if err := os.WriteFile(tokenPath, []byte("secret-from-file-6b1f0d9e2c7a4835be90\n"), 0o600); err != nil {
 		t.Fatalf("write token file: %v", err)
 	}
 	srv, err := buildWebServer("test-profile", []string{"--listen", "0.0.0.0:0", "--token-file", tokenPath}, nil, noopMutator{})
@@ -52,7 +68,8 @@ func TestBuildWebServer_AllowsNonLoopbackWithTokenFile(t *testing.T) {
 	}
 
 	validReq := httptest.NewRequest(http.MethodGet, "/api/mcps", nil)
-	validReq.Header.Set("Authorization", "Bearer secret-from-file")
+	validReq.Host = "localhost"
+	validReq.Header.Set("Authorization", "Bearer secret-from-file-6b1f0d9e2c7a4835be90")
 	validResponse := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(validResponse, validReq)
 	if validResponse.Code != http.StatusOK {
@@ -60,6 +77,7 @@ func TestBuildWebServer_AllowsNonLoopbackWithTokenFile(t *testing.T) {
 	}
 
 	invalidReq := httptest.NewRequest(http.MethodGet, "/api/mcps", nil)
+	invalidReq.Host = "localhost"
 	invalidReq.Header.Set("Authorization", "Bearer wrong-token")
 	invalidResponse := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(invalidResponse, invalidReq)
@@ -101,10 +119,12 @@ func TestBuildWebServer_AllowsNonLoopbackWithInsecureBind(t *testing.T) {
 	assertMCPManagerUnavailable(t, srv)
 }
 
-func TestBuildWebServer_DefaultLoopbackUnchanged(t *testing.T) {
-	srv, err := buildWebServer("test-profile", []string{"--listen", "127.0.0.1:0"}, nil, noopMutator{})
+// OLD-W-1: a loopback bind with no token now gets a generated token; the
+// old tokenless loopback server is --no-auth.
+func TestBuildWebServer_NoAuthLoopbackUnchanged(t *testing.T) {
+	srv, err := buildWebServer("test-profile", []string{"--listen", "127.0.0.1:0", "--no-auth"}, nil, noopMutator{})
 	if err != nil {
-		t.Fatalf("default loopback bind without token should still work, got %v", err)
+		t.Fatalf("loopback bind with --no-auth should still work, got %v", err)
 	}
 	if srv == nil {
 		t.Fatal("expected a server")
@@ -122,9 +142,18 @@ func assertMCPManagerUnavailable(t *testing.T, srv interface {
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/api/mcps", nil)
+	req.Host = "localhost"
 	response := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(response, req)
 	if response.Code != http.StatusServiceUnavailable {
 		t.Fatalf("tokenless MCP route should remain unavailable with 503, got %d", response.Code)
+	}
+}
+
+// W-3: a guessable token on a network bind is refused before boot.
+func TestBuildWebServer_RefusesNonLoopbackWithWeakToken(t *testing.T) {
+	_, err := buildWebServer("test-profile", []string{"--listen", "0.0.0.0:0", "--token", "secret"}, nil, noopMutator{})
+	if err == nil || !strings.Contains(err.Error(), "weak auth token") {
+		t.Fatalf("weak token on a non-loopback bind: err = %v, want a weak-token refusal", err)
 	}
 }

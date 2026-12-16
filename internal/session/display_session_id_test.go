@@ -33,6 +33,16 @@ func TestDisplaySessionID(t *testing.T) {
 			want: "cdx-789",
 		},
 		{
+			name: "kimi",
+			inst: &Instance{Tool: "kimi", KimiSessionID: "kimi-native", GenericSessionID: "not-kimi"},
+			want: "kimi-native",
+		},
+		{
+			name: "devin",
+			inst: &Instance{Tool: "devin", DevinSessionID: "luminous-macaroni", GenericSessionID: "not-devin"},
+			want: "luminous-macaroni",
+		},
+		{
 			name: "claude without id",
 			inst: &Instance{Tool: "claude"},
 			want: "",

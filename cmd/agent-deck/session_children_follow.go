@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/session"
+	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
 
 // childRow is one child in `session children` output — shared by the one-shot
@@ -18,6 +20,14 @@ type childRow struct {
 	DoneStatus  string `json:"done_status,omitempty"`
 	DoneSummary string `json:"done_summary,omitempty"`
 	DoneAt      string `json:"done_at,omitempty"`
+	// BackgroundWork is the in-flight background work keeping the child
+	// running (issue #2473); omitted otherwise. Not part of the --follow diff.
+	BackgroundWork *tmux.BackgroundWork `json:"background_work,omitempty"`
+	// ReportsTo is the launcher this child reports to (issue #3165), when it
+	// has one: this session for a worker it launched from inside a
+	// sub-session, another session for a nested worker its launcher hears
+	// from. Not part of the --follow diff.
+	ReportsTo string `json:"reports_to,omitempty"`
 }
 
 // followEvent is one JSONL line on the --follow stream. Consumers key off
@@ -46,14 +56,54 @@ type followSummary struct {
 	DoneFail int    `json:"done_fail"`
 }
 
+// childRowsSampling says whether buildChildRows may capture each child's pane.
+type childRowsSampling bool
+
+const (
+	// sampleChildPanes: one pane capture per child, the sample the hook-lag
+	// rule needs. The polling surfaces: `session children --json` / `--follow`.
+	sampleChildPanes childRowsSampling = true
+	// cachedChildStatus: no capture. The parent's hook handler
+	// (buildChildrenContextSummary) runs inside Claude Code's
+	// UserPromptSubmit/SessionStart and must not pay N captures per prompt
+	// (review round 4 P2); it reads the light the hook file and the persisted
+	// hook-lag evidence already give.
+	cachedChildStatus childRowsSampling = false
+)
+
 // buildChildRows converts refreshed child instances into rows. Callers must
 // have run session.RefreshInstancesForCLIStatus on kids first so UpdateStatus
 // sees warm tmux caches and hook statuses (issue #610).
-func buildChildRows(kids []*session.Instance) []childRow {
+//
+// With sampleChildPanes each child gets the same single pane capture the
+// other CLI surfaces take (`list --json`, `status`, `session show`): one
+// Substate() per child per call, i.e. one capture-pane subprocess per child
+// that has a live tmux session, taken after UpdateStatus and before the
+// status is read. This is the sample the hook-lag rule (session/hook_lag.go)
+// accumulates, so a conductor whose only poll is `session children --json` /
+// `--follow` still advances it (review round 3 P2-4), and the status printed
+// describes the frame the capture saw. Cost per call: N children × one
+// capture, the same as `list --json` over N sessions; --follow pays it once
+// per interval.
+//
+// With cachedChildStatus nothing is captured: UpdateStatus alone, which on a
+// fresh hook is the hook fast path (no tmux call) and otherwise the cached
+// status pass every CLI surface makes. Hook handlers use this.
+//
+// Like the other listings (`list --json`, the web session list), every child
+// shares one StatusUpdatePass and skips native session-ID discovery, which
+// belongs to the poller. A fresh CLI process otherwise ran discovery for every
+// running child, starting ps per child and again per pane process, on a
+// parent's every prompt.
+func buildChildRows(kids []*session.Instance, sampling childRowsSampling) []childRow {
 	rows := make([]childRow, 0, len(kids))
+	var pass session.StatusUpdatePass
 	for _, k := range kids {
-		_ = k.UpdateStatus()
-		row := childRow{ID: k.ID, Title: k.Title, Status: StatusString(k.Status)}
+		_ = pass.UpdateStatusOnly(k)
+		if sampling == sampleChildPanes {
+			_ = k.Substate() // before Status: see buildListJSONRows
+		}
+		row := childRow{ID: k.ID, Title: k.Title, Status: StatusString(k.Status), BackgroundWork: k.BackgroundWorkJSON(), ReportsTo: launcherOf(k)}
 		if e, ok := session.ReadLedgerEntry(k.ID); ok {
 			row.DoneStatus = e.Status
 			row.DoneSummary = e.Summary
@@ -110,15 +160,18 @@ func diffChildEvents(prev, curr []childRow) []followEvent {
 	return events
 }
 
-// childTerminal reports whether a child needs no further supervision: it
-// asserted the completion sentinel (ok or fail), or its process is gone.
-// idle WITHOUT a sentinel is not terminal — an agent parked at the prompt may
-// just be between turns, and treating it as done would end --until-done early.
+// childTerminal reports whether the child's current live state needs no further
+// supervision. DoneStatus is historical, so it corroborates terminal state only
+// while the child is idle; it must never override active or unknown live state.
 func childTerminal(r childRow) bool {
-	if r.DoneStatus != "" {
+	switch r.Status {
+	case "waiting", "error", "stopped":
 		return true
+	case "idle":
+		return r.DoneStatus != ""
+	default:
+		return false
 	}
-	return r.Status == "error" || r.Status == "stopped"
 }
 
 func allChildrenTerminal(rows []childRow) bool {
@@ -176,7 +229,7 @@ func loadChildRows(profile, parentID string) ([]childRow, error) {
 
 	kids := childrenOf(parentID, instances)
 	session.RefreshInstancesForCLIStatus(kids)
-	return buildChildRows(kids), nil
+	return buildChildRows(kids, sampleChildPanes), nil
 }
 
 // runChildrenFollow streams child state changes as JSONL until interrupted,
@@ -250,4 +303,13 @@ func runChildrenFollow(profile, parentID string, interval, heartbeat time.Durati
 		}
 		time.Sleep(interval)
 	}
+}
+
+// launcherOf is the launcher k reports to, or "" when it reports to its
+// tree parent (or nobody).
+func launcherOf(k *session.Instance) string {
+	if r := strings.TrimSpace(k.ReportsTo); r != "" && r != k.ID {
+		return r
+	}
+	return ""
 }

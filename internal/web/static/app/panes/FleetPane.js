@@ -1,21 +1,29 @@
 // panes/FleetPane.js -- At-a-glance overview built from the live menu.
-// Renders four stat tiles + a single "Groups" grid of GroupCards. The bundle
+// Renders four stat tiles + a single "Groups" grid of GroupCards (or, when
+// the viewer opts in, the status kanban from FleetStatusBoard.js). The bundle
 // has additional sections (conductor graph, watcher strip) that depend on
 // fields the API does not expose; those render as informative empty hints.
 import { html } from 'htm/preact'
 import { useEffect, useMemo, useState } from 'preact/hooks'
 import { apiFetch } from '../api.js'
 import { menuModelSignal } from '../dataModel.js'
-import { selectedIdSignal } from '../state.js'
-import { activeTabSignal } from '../uiState.js'
+import { selectSession, settingsSignal } from '../state.js'
+import { newestKnownVersion, remoteVersionMark, displayVersion } from '../version.js'
+import { activeTabSignal, fleetViewSignal } from '../uiState.js'
+import { AnnotationLine } from '../annotations.js'
+import { useLazyComponent } from '../lazyModule.js'
 
 const EMPTY_REMOTE_COUNTS = {
   remotesOnline: 0, remotesOffline: 0, sessions: 0,
   running: 0, waiting: 0, idle: 0, error: 0, stopped: 0,
 }
 
+// Live sessions of one remote. /api/remotes keeps archived rows (archived:
+// true) like `remote sessions --json`; an archived session keeps a
+// live-looking status, so the card leaves it out, as the server-side counts
+// and `remote sessions` text output do (#2972).
 function remoteSessions(remote) {
-  return Array.isArray(remote?.sessions) ? remote.sessions : []
+  return Array.isArray(remote?.sessions) ? remote.sessions.filter(s => !s?.archived) : []
 }
 
 function remoteHealth(remote) {
@@ -34,7 +42,9 @@ function remoteAge(remote) {
   return `${Math.floor(seconds / 3600)}h ago`
 }
 
-function RemoteCard({ remote }) {
+function RemoteCard({ remote, newest }) {
+  const version = displayVersion(remote.version)
+  const mark = remoteVersionMark(remote, newest)
   const sessions = remoteSessions(remote)
   const health = remoteHealth(remote)
   const running = sessions.filter(s => s.status === 'running' || s.status === 'starting').length
@@ -45,6 +55,10 @@ function RemoteCard({ remote }) {
       data-testid="fleet-remote-card" data-remote-name=${remote.name}>
       <div class="gc-head">
         <span class="t">${remote.name}</span>
+        ${remote.kind ? html`<span class="fleet-remote-kind" data-testid="fleet-remote-kind">${remote.kind}</span>` : null}
+        ${remote.owner ? html`<span class="fleet-remote-kind fleet-remote-owner" data-testid="fleet-remote-owner">owner: ${remote.owner}</span>` : null}
+        ${version ? html`<span class="fleet-remote-kind fleet-remote-version" data-testid="fleet-remote-version">${version}</span>` : null}
+        ${mark ? html`<span class="fleet-remote-outdated" data-testid="fleet-remote-outdated">${mark}</span>` : null}
         <span class="health"><span class=${`d ${health}`}/></span>
         <span class=${`fleet-remote-state ${remote.online ? 'online' : 'offline'}`}>
           ${remote.stale ? 'stale' : remote.online ? (remote.latencyMs ? `${remote.latencyMs}ms` : 'online') : 'offline'}
@@ -80,7 +94,14 @@ function RemoteCard({ remote }) {
   `
 }
 
+// A group card lists this many session tiles before it folds the rest
+// behind a "+N more" toggle.
+const GROUP_CARD_TILE_LIMIT = 6
+
 function GroupCard({ name, items, onSelect }) {
+  const [expanded, setExpanded] = useState(false)
+  const hidden = Math.max(0, items.length - GROUP_CARD_TILE_LIMIT)
+  const shown = expanded ? items : items.slice(0, GROUP_CARD_TILE_LIMIT)
   const running = items.filter(s => s.status === 'running').length
   const waiting = items.filter(s => s.status === 'waiting').length
   const errors  = items.filter(s => s.status === 'error').length
@@ -93,13 +114,20 @@ function GroupCard({ name, items, onSelect }) {
         <span class="cost"></span>
       </div>
       <div class="gc-tiles">
-        ${items.slice(0, 6).map(s => html`
+        ${shown.map(s => html`
           <button key=${s.id} class="tile" data-testid="fleet-session-tile" data-session-id=${s.id} onClick=${() => onSelect(s.id)}>
             <span class=${`tdot ${s.status}`}/>
             <span class="tn">${s.title}</span>
             ${s.tool && html`<span class="ttool">${s.tool}</span>`}
+            <${AnnotationLine} s=${s} class="tile-annot"/>
           </button>
         `)}
+        ${hidden > 0 && html`
+          <button type="button" class="tile gc-more" data-testid="fleet-group-more"
+            aria-expanded=${expanded} onClick=${() => setExpanded(!expanded)}>
+            ${expanded ? 'Show fewer' : `+${hidden} more`}
+          </button>
+        `}
       </div>
       <div class="gc-foot">
         <span class="cn"><span class="d running"/>${running}</span>
@@ -109,6 +137,15 @@ function GroupCard({ name, items, onSelect }) {
       </div>
     </div>
   `
+}
+
+// The Status view (panes/FleetStatusBoard.js) is opt-in, so its code is
+// fetched the first time a viewer picks it rather than shipped with the
+// default Groups view (see lazyModule.js; switching to Groups and back
+// retries a failed fetch).
+function useStatusBoard(needed) {
+  const board = useLazyComponent(needed, () => import('./FleetStatusBoard.js'), 'fleetStatusBoard', m => m)
+  return needed ? board : null
 }
 
 export function FleetPane() {
@@ -151,6 +188,7 @@ export function FleetPane() {
   const remoteCounts = remoteFleet?.counts || EMPTY_REMOTE_COUNTS
   const remotes = Array.isArray(remoteFleet?.remotes) ? remoteFleet.remotes : []
   const remoteTotal = remoteCounts.remotesOnline + remoteCounts.remotesOffline
+  const newestVersion = newestKnownVersion(settingsSignal.value, remotes)
   const counts = {
     running: localCounts.running + remoteCounts.running,
     waiting: localCounts.waiting + remoteCounts.waiting,
@@ -161,12 +199,27 @@ export function FleetPane() {
   const totalCost = sessions.reduce((n, s) => n + (s.cost || 0), 0)
 
   const onSelect = (id) => {
-    selectedIdSignal.value = id
+    selectSession(id)
     activeTabSignal.value = 'terminal'
   }
+  // Groups is the default; the status kanban is opt-in (agentdeck.fleetView).
+  // With no sessions the toggle is hidden, so a persisted Status choice falls
+  // back to the plain Groups empty state rather than strand the viewer there.
+  const view = sessions.length > 0 && fleetViewSignal.value === 'status' ? 'status' : 'groups'
+  const board = useStatusBoard(view === 'status')
+  // Conductors are pinned in a banner above the Status board, so its columns
+  // and tiles hold the workers only.
+  const conductors = board ? sessions.filter(board.isConductorSession) : []
+  const workers = board ? sessions.filter(s => !board.isConductorSession(s)) : []
+  // Leaf group name ("stride/ws1" -> "ws1"), as the group cards show it.
+  const groupLabels = useMemo(
+    () => Object.fromEntries(groups.map(g => [g.path, g.name || g.label])),
+    [groups],
+  )
 
   return html`
     <div class="fleet" data-testid="fleet-pane">
+      ${board && conductors.map(s => html`<${board.ConductorBanner} key=${s.id} s=${s} onSelect=${onSelect}/>`)}
       <div class="fleet-stats">
         <div class="stat" data-testid="fleet-stat-running"><div class="lbl">RUNNING</div><div class="num running">${counts.running}</div></div>
         <div class="stat" data-testid="fleet-stat-waiting"><div class="lbl">WAITING</div><div class="num waiting">${counts.waiting}</div></div>
@@ -181,6 +234,7 @@ export function FleetPane() {
           </div>`}
         </div>
       </div>
+      ${board && html`<${board.StatusTiles} sessions=${workers}/>`}
 
       ${(remoteTotal > 0 || remoteError) && html`
         <div class="fleet-section" data-testid="fleet-remotes-section">
@@ -191,17 +245,25 @@ export function FleetPane() {
           ${remoteError
             ? html`<div class="fleet-remote-error">${remoteError}</div>`
             : html`<div class="fleet-grid">
-                ${remotes.map(remote => html`<${RemoteCard} key=${remote.name} remote=${remote}/>`)}
+                ${remotes.map(remote => html`<${RemoteCard} key=${remote.name} remote=${remote} newest=${newestVersion}/>`)}
               </div>`}
         </div>
       `}
 
       <div class="fleet-section">
-        <div class="fleet-section-head">
-          <span class="kicker">GROUPS</span>
+        <div class="fleet-section-head fleet-board-head">
+          <span class="kicker">${view === 'status' ? 'BY STATUS' : 'GROUPS'}</span>
+          ${sessions.length > 0 && html`<div class=${`fleet-view-toggle${view === 'status' ? ' on-status' : ''}`} role="group" aria-label="Board layout">
+            ${[['status', 'Status'], ['groups', 'Groups']].map(([id, label]) => html`
+              <button key=${id} class=${view === id ? 'on' : ''} aria-pressed=${view === id}
+                      data-testid=${`fleet-view-${id}`} onClick=${() => { fleetViewSignal.value = id }}>${label}</button>
+            `)}
+          </div>`}
           <span class="sub-kicker">${groups.length} group${groups.length === 1 ? '' : 's'} · ${sessions.length} ${remoteTotal > 0 ? 'local ' : ''}session${sessions.length === 1 ? '' : 's'}</span>
         </div>
-        ${groups.length === 0 || sessions.length === 0
+        ${view === 'status'
+          ? board && html`<${board.StatusKanban} sessions=${workers} groupLabels=${groupLabels} onSelect=${onSelect}/>`
+          : groups.length === 0 || sessions.length === 0
           ? html`<div style="font-family: var(--mono); font-size: 11px; color: var(--muted); padding: 16px;">
               No sessions yet. Use the sidebar to create one.
             </div>`

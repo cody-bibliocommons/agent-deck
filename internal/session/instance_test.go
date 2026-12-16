@@ -836,314 +836,6 @@ func TestInstance_UpdateClaudeSession_RejectZombie(t *testing.T) {
 	}
 }
 
-// TestSyncClaudeSessionFromDisk_Disabled_NoMutation verifies disk-scan sync
-// no longer mutates ClaudeSessionID, even when newer files exist on disk.
-func TestSyncClaudeSessionFromDisk_Disabled_NoMutation(t *testing.T) {
-	configDir := t.TempDir()
-	origConfigDir := os.Getenv("CLAUDE_CONFIG_DIR")
-	os.Setenv("CLAUDE_CONFIG_DIR", configDir)
-	defer func() {
-		if origConfigDir != "" {
-			os.Setenv("CLAUDE_CONFIG_DIR", origConfigDir)
-		} else {
-			os.Unsetenv("CLAUDE_CONFIG_DIR")
-		}
-	}()
-
-	projectPath := "/Users/test/sync-project"
-	projectDirName := ConvertToClaudeDirName(projectPath)
-	projectDir := filepath.Join(configDir, "projects", projectDirName)
-	if err := os.MkdirAll(projectDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-
-	oldSessionID := "11111111-1111-1111-1111-111111111111"
-	newSessionID := "22222222-2222-2222-2222-222222222222"
-
-	// Both files need real conversation data (contain "sessionId") to pass the quality gate.
-	// This simulates /clear: old session had conversation, new session starts with data too.
-	oldContent := `{"sessionId":"` + oldSessionID + `","type":"progress"}`
-	oldPath := filepath.Join(projectDir, oldSessionID+".jsonl")
-	if err := os.WriteFile(oldPath, []byte(oldContent), 0644); err != nil {
-		t.Fatal(err)
-	}
-	pastTime := time.Now().Add(-30 * time.Second)
-	if err := os.Chtimes(oldPath, pastTime, pastTime); err != nil {
-		t.Fatal(err)
-	}
-
-	newContent := `{"sessionId":"` + newSessionID + `","type":"progress"}`
-	if err := os.WriteFile(filepath.Join(projectDir, newSessionID+".jsonl"), []byte(newContent), 0644); err != nil {
-		t.Fatal(err)
-	}
-
-	inst := NewInstanceWithTool("sync-test", projectPath, "claude")
-	inst.ClaudeSessionID = oldSessionID
-	inst.ClaudeDetectedAt = time.Now().Add(-1 * time.Minute)
-	originalDetectedAt := inst.ClaudeDetectedAt
-
-	inst.syncClaudeSessionFromDisk()
-
-	if inst.ClaudeSessionID != oldSessionID {
-		t.Errorf("ClaudeSessionID = %q, want %q (disk scan must be non-authoritative)", inst.ClaudeSessionID, oldSessionID)
-	}
-	if inst.ClaudeDetectedAt != originalDetectedAt {
-		t.Error("ClaudeDetectedAt should not change when disk scan is disabled")
-	}
-}
-
-// TestSyncClaudeSessionFromDisk_NoChangeWhenCurrent verifies no update when
-// the current session is already the most recent file on disk.
-func TestSyncClaudeSessionFromDisk_NoChangeWhenCurrent(t *testing.T) {
-	configDir := t.TempDir()
-	origConfigDir := os.Getenv("CLAUDE_CONFIG_DIR")
-	os.Setenv("CLAUDE_CONFIG_DIR", configDir)
-	defer func() {
-		if origConfigDir != "" {
-			os.Setenv("CLAUDE_CONFIG_DIR", origConfigDir)
-		} else {
-			os.Unsetenv("CLAUDE_CONFIG_DIR")
-		}
-	}()
-
-	projectPath := "/Users/test/nochange-project"
-	projectDirName := ConvertToClaudeDirName(projectPath)
-	projectDir := filepath.Join(configDir, "projects", projectDirName)
-	if err := os.MkdirAll(projectDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-
-	currentID := "33333333-3333-3333-3333-333333333333"
-	if err := os.WriteFile(filepath.Join(projectDir, currentID+".jsonl"), []byte("{}"), 0644); err != nil {
-		t.Fatal(err)
-	}
-
-	originalDetectedAt := time.Now().Add(-1 * time.Minute)
-	inst := NewInstanceWithTool("nochange-test", projectPath, "claude")
-	inst.ClaudeSessionID = currentID
-	inst.ClaudeDetectedAt = originalDetectedAt
-
-	inst.syncClaudeSessionFromDisk()
-
-	if inst.ClaudeSessionID != currentID {
-		t.Errorf("ClaudeSessionID changed to %q, should remain %q", inst.ClaudeSessionID, currentID)
-	}
-	if inst.ClaudeDetectedAt != originalDetectedAt {
-		t.Error("ClaudeDetectedAt should not change when session is already current")
-	}
-}
-
-// TestSyncClaudeSessionFromDisk_IgnoresAgentFiles verifies that agent-*.jsonl files
-// are not picked up as the active session.
-func TestSyncClaudeSessionFromDisk_IgnoresAgentFiles(t *testing.T) {
-	configDir := t.TempDir()
-	origConfigDir := os.Getenv("CLAUDE_CONFIG_DIR")
-	os.Setenv("CLAUDE_CONFIG_DIR", configDir)
-	defer func() {
-		if origConfigDir != "" {
-			os.Setenv("CLAUDE_CONFIG_DIR", origConfigDir)
-		} else {
-			os.Unsetenv("CLAUDE_CONFIG_DIR")
-		}
-	}()
-
-	projectPath := "/Users/test/agent-files-project"
-	projectDirName := ConvertToClaudeDirName(projectPath)
-	projectDir := filepath.Join(configDir, "projects", projectDirName)
-	if err := os.MkdirAll(projectDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-
-	realSession := "abcd1234-abcd-abcd-abcd-abcdabcdabcd"
-	agentSession := "agent-eeee5555-eeee-eeee-eeee-eeeeeeeeeeee"
-
-	realPath := filepath.Join(projectDir, realSession+".jsonl")
-	if err := os.WriteFile(realPath, []byte("{}"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(realPath, time.Now().Add(-10*time.Second), time.Now().Add(-10*time.Second)); err != nil {
-		t.Fatal(err)
-	}
-
-	agentPath := filepath.Join(projectDir, agentSession+".jsonl")
-	if err := os.WriteFile(agentPath, []byte("{}"), 0644); err != nil {
-		t.Fatal(err)
-	}
-
-	inst := NewInstanceWithTool("agent-files-test", projectPath, "claude")
-	inst.ClaudeSessionID = realSession
-	inst.ClaudeDetectedAt = time.Now().Add(-1 * time.Minute)
-
-	inst.syncClaudeSessionFromDisk()
-
-	if inst.ClaudeSessionID != realSession {
-		t.Errorf("ClaudeSessionID = %q, want %q (agent files should be ignored)", inst.ClaudeSessionID, realSession)
-	}
-}
-
-// TestSyncClaudeSessionFromDisk_SkipsNonClaude verifies non-claude tools are no-ops.
-func TestSyncClaudeSessionFromDisk_SkipsNonClaude(t *testing.T) {
-	inst := NewInstanceWithTool("shell-test", "/tmp", "shell")
-	inst.ClaudeSessionID = "should-not-change"
-	inst.syncClaudeSessionFromDisk()
-	if inst.ClaudeSessionID != "should-not-change" {
-		t.Error("syncClaudeSessionFromDisk should be a no-op for non-claude tools")
-	}
-}
-
-// TestSyncClaudeSessionFromDisk_RejectsZombie verifies that disk scan no longer
-// mutates session ID (previously it would reject zombies; now it rejects everything).
-func TestSyncClaudeSessionFromDisk_RejectsZombie(t *testing.T) {
-	configDir := t.TempDir()
-	origConfigDir := os.Getenv("CLAUDE_CONFIG_DIR")
-	os.Setenv("CLAUDE_CONFIG_DIR", configDir)
-	defer func() {
-		if origConfigDir != "" {
-			os.Setenv("CLAUDE_CONFIG_DIR", origConfigDir)
-		} else {
-			os.Unsetenv("CLAUDE_CONFIG_DIR")
-		}
-	}()
-
-	projectPath := "/Users/test/zombie-reject-project"
-	projectDirName := ConvertToClaudeDirName(projectPath)
-	projectDir := filepath.Join(configDir, "projects", projectDirName)
-	if err := os.MkdirAll(projectDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-
-	realID := "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
-	zombieID := "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
-
-	// Real session: has conversation data
-	realContent := `{"sessionId":"` + realID + `","type":"progress"}`
-	realPath := filepath.Join(projectDir, realID+".jsonl")
-	if err := os.WriteFile(realPath, []byte(realContent), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(realPath, time.Now().Add(-30*time.Second), time.Now().Add(-30*time.Second)); err != nil {
-		t.Fatal(err)
-	}
-
-	// Zombie session: newer modification time but no conversation data
-	zombiePath := filepath.Join(projectDir, zombieID+".jsonl")
-	if err := os.WriteFile(zombiePath, []byte(`{"type":"file-history-snapshot"}`), 0644); err != nil {
-		t.Fatal(err)
-	}
-
-	inst := NewInstanceWithTool("zombie-reject-test", projectPath, "claude")
-	inst.ClaudeSessionID = realID
-	inst.ClaudeDetectedAt = time.Now().Add(-1 * time.Minute)
-
-	inst.syncClaudeSessionFromDisk()
-
-	if inst.ClaudeSessionID != realID {
-		t.Errorf("ClaudeSessionID = %q, want %q (real session should NOT be replaced by zombie)", inst.ClaudeSessionID, realID)
-	}
-}
-
-// TestSyncClaudeSessionFromDisk_NoMutation_EvenWithRealCandidate verifies that
-// disk scan no longer upgrades even when the candidate has real conversation data.
-func TestSyncClaudeSessionFromDisk_NoMutation_EvenWithRealCandidate(t *testing.T) {
-	configDir := t.TempDir()
-	origConfigDir := os.Getenv("CLAUDE_CONFIG_DIR")
-	os.Setenv("CLAUDE_CONFIG_DIR", configDir)
-	defer func() {
-		if origConfigDir != "" {
-			os.Setenv("CLAUDE_CONFIG_DIR", origConfigDir)
-		} else {
-			os.Unsetenv("CLAUDE_CONFIG_DIR")
-		}
-	}()
-
-	projectPath := "/Users/test/zombie-upgrade-project"
-	projectDirName := ConvertToClaudeDirName(projectPath)
-	projectDir := filepath.Join(configDir, "projects", projectDirName)
-	if err := os.MkdirAll(projectDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-
-	zombieID := "cccccccc-cccc-cccc-cccc-cccccccccccc"
-	realID := "dddddddd-dddd-dddd-dddd-dddddddddddd"
-
-	// Zombie current: no conversation data
-	zombiePath := filepath.Join(projectDir, zombieID+".jsonl")
-	if err := os.WriteFile(zombiePath, []byte(`{"type":"file-history-snapshot"}`), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(zombiePath, time.Now().Add(-30*time.Second), time.Now().Add(-30*time.Second)); err != nil {
-		t.Fatal(err)
-	}
-
-	// Real candidate: has conversation data, newer
-	realContent := `{"sessionId":"` + realID + `","type":"progress"}`
-	realPath := filepath.Join(projectDir, realID+".jsonl")
-	if err := os.WriteFile(realPath, []byte(realContent), 0644); err != nil {
-		t.Fatal(err)
-	}
-
-	inst := NewInstanceWithTool("zombie-upgrade-test", projectPath, "claude")
-	inst.ClaudeSessionID = zombieID
-	inst.ClaudeDetectedAt = time.Now().Add(-1 * time.Minute)
-
-	inst.syncClaudeSessionFromDisk()
-
-	// Disk scan is disabled -- session ID must not change
-	if inst.ClaudeSessionID != zombieID {
-		t.Errorf("ClaudeSessionID = %q, want %q (disk scan must not mutate)", inst.ClaudeSessionID, zombieID)
-	}
-}
-
-// TestSyncClaudeSessionFromDisk_RejectsBothZombies verifies that disk scan is
-// fully disabled and does not mutate session ID regardless of file state.
-func TestSyncClaudeSessionFromDisk_RejectsBothZombies(t *testing.T) {
-	configDir := t.TempDir()
-	origConfigDir := os.Getenv("CLAUDE_CONFIG_DIR")
-	os.Setenv("CLAUDE_CONFIG_DIR", configDir)
-	defer func() {
-		if origConfigDir != "" {
-			os.Setenv("CLAUDE_CONFIG_DIR", origConfigDir)
-		} else {
-			os.Unsetenv("CLAUDE_CONFIG_DIR")
-		}
-	}()
-
-	projectPath := "/Users/test/both-zombies-project"
-	projectDirName := ConvertToClaudeDirName(projectPath)
-	projectDir := filepath.Join(configDir, "projects", projectDirName)
-	if err := os.MkdirAll(projectDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-
-	zombieA := "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"
-	zombieB := "ffffffff-ffff-ffff-ffff-ffffffffffff"
-
-	// Zombie A (current): no conversation data
-	zombieAPath := filepath.Join(projectDir, zombieA+".jsonl")
-	if err := os.WriteFile(zombieAPath, []byte(`{"type":"file-history-snapshot"}`), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(zombieAPath, time.Now().Add(-30*time.Second), time.Now().Add(-30*time.Second)); err != nil {
-		t.Fatal(err)
-	}
-
-	// Zombie B (candidate): also no conversation data, but newer
-	zombieBPath := filepath.Join(projectDir, zombieB+".jsonl")
-	if err := os.WriteFile(zombieBPath, []byte(`{"type":"file-history-snapshot"}`), 0644); err != nil {
-		t.Fatal(err)
-	}
-
-	inst := NewInstanceWithTool("both-zombies-test", projectPath, "claude")
-	inst.ClaudeSessionID = zombieA
-	inst.ClaudeDetectedAt = time.Now().Add(-1 * time.Minute)
-
-	inst.syncClaudeSessionFromDisk()
-
-	if inst.ClaudeSessionID != zombieA {
-		t.Errorf("ClaudeSessionID = %q, want %q (should not swap between zombies)", inst.ClaudeSessionID, zombieA)
-	}
-}
-
 // TestInstance_UpdateGeminiSession_UsesLatestFromFilesystem verifies that
 // UpdateGeminiSession ALWAYS scans filesystem for the most recent session,
 // even if we already have a cached session ID.
@@ -1490,7 +1182,9 @@ func TestBuildCodexCommand_CustomWrapperPreservesToolIdentity(t *testing.T) {
 	// Plant a rollout file under HOME/.codex so the resume branch is exercised.
 	writeFakeCodexRollout(t, filepath.Join(tmpDir, ".codex"), inst.CodexSessionID)
 	cmd = inst.buildCodexCommand(inst.Command)
-	if !strings.Contains(cmd, "codex-wrapper resume 019d1af6-c425-7791-8fd1-38c0fc43062c") {
+	// Launch flags (yolo/model/identity injection) sit between the wrapper
+	// and the resume subcommand, so check the two ends rather than adjacency.
+	if !strings.Contains(cmd, "AGENTDECK_PROFILE=_test codex-wrapper") || !strings.HasSuffix(cmd, " resume 019d1af6-c425-7791-8fd1-38c0fc43062c") {
 		t.Fatalf("buildCodexCommand should resume through the custom wrapper, got %q", cmd)
 	}
 }
@@ -1635,6 +1329,9 @@ func TestBuildCodexCommand_ConfiguredCommandResume(t *testing.T) {
 	inst.CodexSessionID = id
 	writeFakeCodexRollout(t, filepath.Join(tmpDir, ".codex"), id)
 
+	// Identity injection sits between the command and `resume`; this test
+	// pins the configured-command/CODEX_HOME adjacency, so switch it off.
+	inst.IdentityInjectionDisabled = true
 	cmd := inst.buildCodexCommand("codex")
 	if !strings.Contains(cmd, "codex-v2 resume "+id) {
 		t.Fatalf("configured Codex command should be used for resume, got %q", cmd)
@@ -1694,6 +1391,9 @@ func TestBuildCodexCommand_InlineCodexHomeForRolloutCheck(t *testing.T) {
 	inst.CodexSessionID = id
 	writeFakeCodexRollout(t, codexHome, id)
 
+	// Identity injection sits between the command and `resume`; this test
+	// pins the configured-command/CODEX_HOME adjacency, so switch it off.
+	inst.IdentityInjectionDisabled = true
 	cmd := inst.buildCodexCommand("codex")
 	if !strings.Contains(cmd, "CODEX_HOME="+codexHome+" codex resume "+id) {
 		t.Fatalf("inline CODEX_HOME command should resume from configured home, got %q", cmd)
@@ -1728,6 +1428,9 @@ func TestBuildCodexCommand_QuotedInlineCodexHomeWithSpaces(t *testing.T) {
 	inst.CodexSessionID = id
 	writeFakeCodexRollout(t, codexHome, id)
 
+	// Identity injection sits between the command and `resume`; this test
+	// pins the configured-command/CODEX_HOME adjacency, so switch it off.
+	inst.IdentityInjectionDisabled = true
 	cmd := inst.buildCodexCommand("codex")
 	if !strings.Contains(cmd, `CODEX_HOME="`+codexHome+`" codex resume `+id) {
 		t.Fatalf("quoted inline CODEX_HOME command should resume from configured home, got %q", cmd)
@@ -3458,14 +3161,14 @@ func TestInstance_HookFastPath_CodexRunningStale(t *testing.T) {
 	}
 }
 
-func TestInstance_HookFastPath_CodexWaitingFreshness(t *testing.T) {
+func TestInstance_HookFastPath_CodexWaitingExpiresPromptly(t *testing.T) {
 	inst := NewInstanceWithTool("hook-codex-waiting", "/tmp/test", "codex")
 	inst.hookStatus = "waiting"
-	inst.hookLastUpdate = time.Now().Add(-30 * time.Second)
+	inst.hookLastUpdate = time.Now().Add(-6 * time.Second)
 
 	_, fresh := inst.GetHookStatus()
-	if !fresh {
-		t.Error("codex waiting hook should be fresh for waiting window")
+	if fresh {
+		t.Error("codex waiting hook should expire promptly so tmux can detect a new turn")
 	}
 }
 
@@ -3843,7 +3546,7 @@ exit 1
 		TmuxSocketName: "test-socket",
 		tmuxSession:    &tmux.Session{Name: "multi-window", SocketName: "test-socket"},
 	}
-	pids, err := inst.collectTmuxPaneProcessTreePIDs()
+	pids, err := inst.collectTmuxPaneProcessTreePIDs(nil)
 	if err != nil {
 		t.Fatalf("collect session panes: %v", err)
 	}
@@ -3870,7 +3573,7 @@ func TestCollectProcessTreePIDsViaPgrepReportsFailure(t *testing.T) {
 	}
 	t.Setenv("PATH", dir)
 
-	pids, err := collectProcessTreePIDsViaPgrep(100)
+	pids, err := collectProcessTreePIDsViaPgrep(context.Background(), 100)
 	if err == nil {
 		t.Fatal("pgrep execution failure must make process-tree discovery incomplete")
 	}
@@ -4045,10 +3748,10 @@ func TestQueryCodexSessionFromDockerProcFDCompleteness(t *testing.T) {
 
 func TestCodexProcessCandidateDiscoveryFailureIsUndetermined(t *testing.T) {
 	inst := &Instance{}
-	if _, err := inst.collectCodexProcessCandidates(); err == nil {
+	if _, err := inst.collectCodexProcessCandidates(nil); err == nil {
 		t.Fatal("missing tmux session must make candidate discovery undetermined")
 	}
-	if _, _, err := inst.queryCodexSessionFromProcessFiles(); err == nil {
+	if _, _, err := inst.queryCodexSessionFromProcessFiles(nil); err == nil {
 		t.Fatal("incomplete candidate discovery must reach the process-file caller")
 	}
 }
@@ -4212,10 +3915,21 @@ func TestInstance_UpdateHookStatus_UsesAnchorWhenHookSessionIDMissing_Claude(t *
 }
 
 func TestInstance_UpdateHookStatus_UsesAnchorWhenHookSessionIDMissing_Codex(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	codexHome := filepath.Join(home, ".codex")
+	t.Setenv("CODEX_HOME", codexHome)
 
 	inst := NewInstanceWithTool("hook-anchor-codex", "/tmp/test", "codex")
+	// The Codex notify writer stores each payload id as the anchor, so an
+	// ephemeral title thread can land there too: a turn end binds the anchor
+	// only once its thread owns a rollout.
 	WriteHookSessionAnchor(inst.ID, "anchor-codex-1")
+	inst.UpdateHookStatus(&HookStatus{Status: "waiting", Event: "turn/completed", UpdatedAt: time.Now()})
+	if inst.CodexSessionID != "" {
+		t.Fatalf("rollout-less anchor bound on a turn end: %q", inst.CodexSessionID)
+	}
+	seedCodex155Rollout(t, codexHome, "anchor-codex-1", "turn-1")
 
 	hookStatus := &HookStatus{
 		Status:    "waiting",

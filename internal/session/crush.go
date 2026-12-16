@@ -47,7 +47,8 @@ func (i *Instance) buildCrushCommand(baseCommand string) string {
 		return baseCommand
 	}
 
-	envPrefix := i.buildEnvSourceCommand()
+	// AGENTDECK_* on the command line, so the process has it from the start (#3451).
+	envPrefix := i.buildEnvSourceCommand() + i.agentDeckEnvExports()
 
 	// Passthrough: custom command from CLI (not the bare name)
 	trimmed := strings.TrimSpace(baseCommand)
@@ -62,11 +63,8 @@ func (i *Instance) buildCrushCommand(baseCommand string) string {
 	// override is present.
 	if len(i.ToolOptionsJSON) > 0 {
 		if opts, err := UnmarshalCrushOptions(i.ToolOptionsJSON); err == nil && opts != nil {
-			args := opts.ToArgs()
-			if len(args) > 0 {
-				cmd += " " + strings.Join(args, " ")
-			}
-			return envPrefix + cmd
+			// Quoted: ResumeSessionID comes from stored ToolOptionsJSON.
+			return envPrefix + cmd + ompArgsSuffix(opts.ToArgs())
 		}
 	}
 

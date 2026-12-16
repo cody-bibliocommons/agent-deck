@@ -136,7 +136,7 @@ func GetHermesConfigDir() string {
 	if err != nil {
 		return filepath.Join(os.TempDir(), ".hermes")
 	}
-	return filepath.Join(home, ".hermes")
+	return sandboxedToolDir("Hermes config dir", filepath.Join(home, ".hermes"))
 }
 
 // InjectHermesHooks injects agent-deck hook entries into Hermes's config.yaml.
@@ -186,7 +186,7 @@ func InjectHermesHooks(configDir string) (bool, error) {
 		return false, fmt.Errorf("marshal config.yaml: %w", err)
 	}
 
-	if err := atomicfile.WriteFile(configPath, out, 0600); err != nil {
+	if err := atomicfile.WritePrivate(configPath, out); err != nil {
 		return false, fmt.Errorf("write config.yaml: %w", err)
 	}
 
@@ -289,7 +289,7 @@ func RemoveHermesHooks(configDir string) (bool, error) {
 		return false, fmt.Errorf("marshal config.yaml: %w", err)
 	}
 
-	if err := atomicfile.WriteFile(configPath, out, 0600); err != nil {
+	if err := atomicfile.WritePrivate(configPath, out); err != nil {
 		return false, fmt.Errorf("write config.yaml: %w", err)
 	}
 

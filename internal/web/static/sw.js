@@ -1,4 +1,7 @@
-const CACHE_VERSION = "agentdeck-shell-v8"
+// Filled in by handleServiceWorker (internal/web/static_files.go) with the
+// build version and a hash of the embedded static tree, so every asset change
+// installs a new worker and the activate handler drops the old caches.
+const CACHE_VERSION = "agentdeck-shell-{{SW_BUILD_ID}}"
 const SHELL_CACHE = CACHE_VERSION
 const APP_SHELL_URLS = [
   "/",
@@ -148,16 +151,9 @@ async function handleRuntimeRequest(req, pathname) {
     return await fetch(req)
   } catch (_err) {
     if (pathname.startsWith("/events/")) {
-      return new Response(
-        'event: error\ndata: {"error":{"code":"SERVER_UNAVAILABLE","message":"Agent Deck server unavailable"}}\n\n',
-        {
-          status: 503,
-          headers: {
-            "Content-Type": "text/event-stream; charset=utf-8",
-            "Cache-Control": "no-cache",
-          },
-        },
-      )
+      // EventSource retries network failures, but a synthetic HTTP error
+      // permanently closes the stream and strands its application singleton.
+      throw _err
     }
 
     if (pathname.startsWith("/api/")) {

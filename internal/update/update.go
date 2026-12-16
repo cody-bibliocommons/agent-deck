@@ -5,18 +5,25 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/agentpaths"
+	"github.com/asheshgoplani/agent-deck/internal/atomicfile"
+	"github.com/asheshgoplani/agent-deck/internal/optiming"
 )
 
 const (
@@ -36,11 +43,24 @@ const (
 	DefaultCheckInterval = 1 * time.Hour
 )
 
-// checkInterval stores the configurable interval (set via SetCheckInterval)
+// checkInterval stores the configurable interval (set via
+// SetCheckIntervalDuration)
 var checkInterval = DefaultCheckInterval
 
-// apiBaseURL is the base URL for GitHub API calls. Overridable in tests.
-var apiBaseURL = "https://api.github.com"
+// apiBaseURL is the base URL for GitHub API calls. Overridable in tests, and
+// at runtime via AGENTDECK_GITHUB_API_BASE_URL for driving a real binary
+// against a fake release server (sandboxed end-to-end proofs of the update
+// flow) without ever pointing it at the real GitHub API.
+var apiBaseURL = envOr("AGENTDECK_GITHUB_API_BASE_URL", "https://api.github.com")
+
+// envOr returns the trimmed value of the named env var, or fallback when
+// unset or blank.
+func envOr(name, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(name)); v != "" {
+		return v
+	}
+	return fallback
+}
 
 // detectHomebrewManagedInstall is a test seam for self-update install paths.
 var detectHomebrewManagedInstall = DetectHomebrewManagedInstall
@@ -56,11 +76,36 @@ var bridgeScriptInstaller func() error
 // UpdateBridgePy falls back to the default XDG/legacy resolution.
 var conductorDirResolver func() (string, error)
 
-// SetCheckInterval sets the update check interval from config
-func SetCheckInterval(hours int) {
-	if hours > 0 {
-		checkInterval = time.Duration(hours) * time.Hour
+// SetCheckIntervalDuration sets the update check interval directly. Used to
+// wire [updates].check_interval (a duration string, default 90s) so the
+// near-event-driven poll cadence isn't limited to whole hours.
+func SetCheckIntervalDuration(d time.Duration) {
+	if d > 0 {
+		checkInterval = d
 	}
+}
+
+// cacheFreshMarginMax caps the margin cacheFreshFor takes off the interval.
+const cacheFreshMarginMax = 10 * time.Second
+
+// cacheFreshFor is how long a saved check answers CheckForUpdate without a
+// poll: the check interval less a small margin (10%, at most 10s).
+//
+// A headless poller (notify-daemon, `web --no-tui`) ticks every check
+// interval, and the cache it saved on the previous tick is stamped after
+// that tick's network round trip. Compared against the full interval, the
+// next tick finds the cache younger than the interval by that lag, serves
+// it, and only every second tick reaches GitHub: a new release was noticed
+// up to twice check_interval (default 90s, so 3 min) after publishing. The
+// margin absorbs the lag so every tick polls, as check_interval documents.
+// Polls stay conditional (If-None-Match with the cached ETag), and a cache
+// another process saved moments ago is still shared.
+func cacheFreshFor(interval time.Duration) time.Duration {
+	margin := interval / 10
+	if margin > cacheFreshMarginMax {
+		margin = cacheFreshMarginMax
+	}
+	return interval - margin
 }
 
 // SetBridgeScriptInstaller configures the bridge.py installer used after updates.
@@ -104,6 +149,23 @@ type UpdateCache struct {
 	DownloadURL    string    `json:"download_url"`
 	ReleaseURL     string    `json:"release_url"`
 	ReleasesBehind int       `json:"releases_behind,omitempty"`
+	// ETag is the GitHub response's ETag for /releases/latest, sent back as
+	// If-None-Match on the next poll. GitHub answers an unchanged resource
+	// with 304 Not Modified, which does not count against the caller's API
+	// rate limit, so polling every check_interval (default 90s) stays cheap
+	// between releases.
+	ETag string `json:"etag,omitempty"`
+	// ReleasesETag and RecentTags are the ETag and tag names of the last
+	// /releases listing, so recounting ReleasesBehind after an upgrade
+	// revalidates the listing (304, free) instead of re-fetching it.
+	ReleasesETag string   `json:"releases_etag,omitempty"`
+	RecentTags   []string `json:"recent_tags,omitempty"`
+	// RecheckAt is set when a poll was refused for the rate limit: when
+	// GitHub said the budget comes back. Until then the cache answers
+	// (polling again would only be refused); from then on it is stale,
+	// whatever CheckedAt says, so the next check polls right after the
+	// reset instead of up to a check interval later.
+	RecheckAt time.Time `json:"recheck_at,omitempty"`
 }
 
 // UpdateInfo contains information about an available update
@@ -179,6 +241,53 @@ func loadCache() (*UpdateCache, error) {
 
 // saveCache saves the update cache to disk
 func saveCache(cache *UpdateCache) error {
+	unlock := lockCacheWrites()
+	defer unlock()
+	return saveCacheLocked(cache)
+}
+
+// cacheLockFileName serializes writers of the update cache across
+// processes, so a rate-limit mark (a read-modify-write) cannot overwrite an
+// answer another process saves in between.
+const cacheLockFileName = "update-cache.lock"
+
+// cacheLockWait bounds how long a cache writer waits for the lock before it
+// writes without it: the cache is best-effort and a stuck holder must not
+// block an update check.
+const cacheLockWait = 2 * time.Second
+
+// lockCacheWrites takes the cache write lock (an flock on Unix; a no-op on
+// Windows), waiting at most cacheLockWait. The returned func releases it.
+// When the lock cannot be taken it returns a no-op and the caller writes
+// unlocked, as before the lock existed.
+func lockCacheWrites() func() {
+	cacheDir, err := getCacheDir()
+	if err != nil {
+		return func() {}
+	}
+	if err := os.MkdirAll(cacheDir, 0755); err != nil {
+		return func() {}
+	}
+	f, err := os.OpenFile(filepath.Join(cacheDir, cacheLockFileName), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return func() {}
+	}
+	deadline := time.Now().Add(cacheLockWait)
+	for {
+		ok, lockErr := flockExclusiveNB(f)
+		if ok && lockErr == nil {
+			return func() { flockRelease(f); _ = f.Close() }
+		}
+		if lockErr != nil || time.Now().After(deadline) {
+			_ = f.Close()
+			return func() {}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// saveCacheLocked writes the cache; the caller holds lockCacheWrites.
+func saveCacheLocked(cache *UpdateCache) error {
 	cacheDir, err := getCacheDir()
 	if err != nil {
 		return err
@@ -193,8 +302,10 @@ func saveCache(cache *UpdateCache) error {
 		return err
 	}
 
+	// Temp file + rename: a reader in another process (readers take no
+	// lock) sees the old cache or the new one, never a torn write.
 	cachePath := filepath.Join(cacheDir, CacheFileName)
-	return os.WriteFile(cachePath, data, 0644)
+	return atomicfile.WriteFile(cachePath, data, 0644)
 }
 
 // resolveGitHubToken returns a GitHub token from (in order) GITHUB_TOKEN,
@@ -205,6 +316,14 @@ func saveCache(cache *UpdateCache) error {
 // enterprise credential. Any failure invoking `gh` (including "no token
 // for github.com") is treated as "no token" so we fall back to anonymous
 // requests.
+//
+// When none of those yields a token, the fallback set with
+// SetGitHubTokenFallback (the CLI wires a GITHUB_TOKEN or GH_TOKEN the
+// user already stored with `agent-deck secret set`) is asked last. A
+// background service (the notify daemon, a controller's nudge over ssh)
+// often has no GITHUB_TOKEN and no usable gh login even where the user's
+// shell does. A token is never required: without one the request goes out
+// anonymously.
 func resolveGitHubToken() string {
 	if t := strings.TrimSpace(os.Getenv("GITHUB_TOKEN")); t != "" {
 		return t
@@ -212,71 +331,171 @@ func resolveGitHubToken() string {
 	if t := strings.TrimSpace(os.Getenv("GH_TOKEN")); t != "" {
 		return t
 	}
-	if _, err := exec.LookPath("gh"); err != nil {
-		return ""
+	if _, err := exec.LookPath("gh"); err == nil {
+		if out, err := exec.Command("gh", "auth", "token", "--hostname", "github.com").Output(); err == nil {
+			if t := strings.TrimSpace(string(out)); t != "" {
+				return t
+			}
+		}
 	}
-	out, err := exec.Command("gh", "auth", "token", "--hostname", "github.com").Output()
-	if err != nil {
-		return ""
+	if githubTokenFallback != nil {
+		return strings.TrimSpace(githubTokenFallback())
 	}
-	return strings.TrimSpace(string(out))
+	return ""
+}
+
+// githubTokenFallback is the last token source resolveGitHubToken asks; see
+// SetGitHubTokenFallback.
+var githubTokenFallback func() string
+
+// SetGitHubTokenFallback sets a token source resolveGitHubToken asks after
+// the environment and gh. It must return "" when it has no token and must
+// never print or log the value.
+func SetGitHubTokenFallback(f func() string) {
+	githubTokenFallback = f
+}
+
+// dropTokenOffGitHub is the API client's redirect policy: Go's default
+// (at most 10 redirects) plus no Authorization header on a hop to a URL
+// tokenAllowedFor refuses. Go itself keeps the header on a redirect to the
+// same host name (any port) or a subdomain of it, which is wider than
+// "only https://api.github.com".
+func dropTokenOffGitHub(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if !tokenAllowedFor(req.URL) {
+		req.Header.Del("Authorization")
+	}
+	return nil
+}
+
+// githubTokenHost is the only host a GitHub token is ever sent to.
+const githubTokenHost = "api.github.com" //nolint:gosec // G101: a host name, not a credential
+
+// tokenAllowedFor reports whether a GitHub token may be attached to a
+// request for u: only https://api.github.com. AGENTDECK_GITHUB_API_BASE_URL
+// can point the update check at another server (a fake release server in a
+// sandbox), and that server must never receive the user's token. A test
+// seam so fake-server tests can opt their httptest server in.
+var tokenAllowedFor = func(u *url.URL) bool {
+	return u.Scheme == "https" && strings.EqualFold(u.Hostname(), githubTokenHost) && (u.Port() == "" || u.Port() == "443")
 }
 
 // githubAPIGet performs an authenticated GET against the GitHub API when a
 // token is available. On a 403 response from an unauthenticated request it
 // returns a friendlier rate-limit error pointing the user at authentication.
 func githubAPIGet(url string) (*http.Response, bool, error) {
-	req, err := http.NewRequest(http.MethodGet, url, nil)
-	if err != nil {
-		return nil, false, err
-	}
-	token := resolveGitHubToken()
-	authed := token != ""
-	if authed {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, authed, err
-	}
-	return resp, authed, nil
+	return githubAPIGetConditional(url, "")
 }
 
-// rateLimitError returns a friendlier error for an unauthenticated 403 from
-// GitHub, or the original status-based error otherwise.
-func rateLimitError(status int, authed bool) error {
+// githubAPIGetConditional is githubAPIGet with an optional If-None-Match
+// sent when etag is non-empty, so an unchanged release answers 304 Not
+// Modified instead of re-sending (and re-billing the rate limit for) the
+// full body.
+//
+// A rate-limited answer (403/429, see rateLimitFromResponse) whose wait is
+// short is retried in place (inlineRateLimitWait); otherwise it comes back
+// as a *RateLimitError with the reset time, and resp is nil.
+func githubAPIGetConditional(rawURL, etag string) (*http.Response, bool, error) {
+	token := ""
+	authed := false
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+		if err != nil {
+			return nil, false, err
+		}
+		if attempt == 0 && tokenAllowedFor(req.URL) {
+			token = resolveGitHubToken()
+			authed = token != ""
+		}
+		if authed {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		req.Header.Set("Accept", "application/vnd.github+json")
+		if etag != "" {
+			req.Header.Set("If-None-Match", etag)
+		}
+
+		client := &http.Client{Timeout: 10 * time.Second, CheckRedirect: dropTokenOffGitHub}
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, authed, err
+		}
+		rl, limited := rateLimitFromResponse(resp, authed, timeNow())
+		if !limited {
+			return resp, authed, nil
+		}
+		resp.Body.Close()
+		wait, retry := inlineRateLimitWait(rl, attempt, timeNow())
+		if !retry {
+			return nil, authed, rl
+		}
+		if err := rateLimitSleep(context.Background(), wait); err != nil {
+			return nil, authed, rl
+		}
+	}
+}
+
+// statusError is the error for a non-OK GitHub answer that is not a rate
+// limit (those come back from githubAPIGetConditional as *RateLimitError).
+// An anonymous 403 without rate-limit signals still says how to
+// authenticate.
+func statusError(status int, authed bool) error {
 	if status == http.StatusForbidden && !authed {
-		return fmt.Errorf("GitHub API rate limit exceeded (anonymous limit is 60/hour). Set GITHUB_TOKEN or install/login with the gh CLI to authenticate")
+		return fmt.Errorf("GitHub API returned status 403 to an anonymous request. Set GITHUB_TOKEN or install/login with the gh CLI to authenticate")
 	}
 	return fmt.Errorf("GitHub API returned status %d", status)
 }
 
-// fetchRecentReleases fetches the most recent `limit` releases from GitHub
-// (newest first). Used by CheckForUpdate to compute ReleasesBehind.
-func fetchRecentReleases(limit int) ([]Release, error) {
+// fetchRecentReleasesConditional fetches the most recent `limit` releases from
+// GitHub (newest first; CheckForUpdate uses them to compute ReleasesBehind)
+// with If-None-Match: on a 304 (notModified) releases is nil and the caller
+// keeps its cached listing; newETag is the answer's ETag either way.
+func fetchRecentReleasesConditional(limit int, etag string) (releases []Release, newETag string, notModified bool, err error) {
 	if limit <= 0 {
 		limit = recentReleasesLimit
 	}
 	url := fmt.Sprintf("%s/repos/%s/releases?per_page=%d", apiBaseURL, GitHubRepo, limit)
 
-	resp, authed, err := githubAPIGet(url)
+	resp, authed, err := githubAPIGetConditional(url, etag)
 	if err != nil {
-		return nil, fmt.Errorf("failed to list releases: %w", err)
+		return nil, "", false, fmt.Errorf("failed to list releases: %w", err)
 	}
 	defer resp.Body.Close()
+	newETag = resp.Header.Get("ETag")
 
+	if resp.StatusCode == http.StatusNotModified {
+		return nil, newETag, true, nil
+	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, rateLimitError(resp.StatusCode, authed)
+		return nil, newETag, false, statusError(resp.StatusCode, authed)
 	}
 
-	var releases []Release
 	if err := json.NewDecoder(resp.Body).Decode(&releases); err != nil {
-		return nil, fmt.Errorf("failed to parse release list: %w", err)
+		return nil, newETag, false, fmt.Errorf("failed to parse release list: %w", err)
 	}
-	return releases, nil
+	return releases, newETag, false, nil
+}
+
+// releaseTags is the tag names of releases, as UpdateCache.RecentTags keeps them.
+func releaseTags(releases []Release) []string {
+	tags := make([]string, 0, len(releases))
+	for _, r := range releases {
+		tags = append(tags, r.TagName)
+	}
+	return tags
+}
+
+// countTagsBehind is CountReleasesBehind over cached tag names.
+func countTagsBehind(currentVersion string, tags []string) int {
+	behind := 0
+	for _, t := range tags {
+		if ReleaseSupersedes(t, currentVersion) {
+			behind++
+		}
+	}
+	return behind
 }
 
 // CountReleasesBehind returns how many entries in `releases` are strictly
@@ -286,7 +505,7 @@ func fetchRecentReleases(limit int) ([]Release, error) {
 func CountReleasesBehind(currentVersion string, releases []Release) int {
 	behind := 0
 	for _, r := range releases {
-		if CompareVersions(r.TagName, currentVersion) > 0 {
+		if ReleaseSupersedes(r.TagName, currentVersion) {
 			behind++
 		}
 	}
@@ -312,14 +531,8 @@ func CachedUpdateInfo(currentVersion string) (*UpdateInfo, error) {
 	if cache == nil || cache.LatestVersion == "" {
 		return nil, nil
 	}
-	info := &UpdateInfo{
-		CurrentVersion: currentVersion,
-		LatestVersion:  cache.LatestVersion,
-		DownloadURL:    cache.DownloadURL,
-		ReleaseURL:     cache.ReleaseURL,
-		ReleasesBehind: cache.ReleasesBehind,
-		Available:      CompareVersions(currentVersion, cache.LatestVersion) < 0,
-	}
+	info := &UpdateInfo{CurrentVersion: currentVersion}
+	applyCacheToInfo(info, cache, currentVersion)
 	return info, nil
 }
 
@@ -339,24 +552,43 @@ func ShouldNudge(info *UpdateInfo) bool {
 
 // fetchLatestRelease fetches the latest release from GitHub
 func fetchLatestRelease() (*Release, error) {
+	release, _, _, err := fetchLatestReleaseConditional("")
+	return release, err
+}
+
+// fetchLatestReleaseConditional fetches the latest release from GitHub,
+// sending If-None-Match: etag when etag is non-empty. notModified is true
+// on a 304 (release is unchanged; release is nil), in which case the caller
+// should keep using its cached copy. newETag is the response's ETag, to
+// remember for the next call regardless of whether it was a 200 or a 304.
+func fetchLatestReleaseConditional(etag string) (release *Release, newETag string, notModified bool, err error) {
+	done := optiming.StartResult("update.check")
+	defer func() { done(err != nil) }()
 	url := fmt.Sprintf("%s/repos/%s/releases/latest", apiBaseURL, GitHubRepo)
 
-	resp, authed, err := githubAPIGet(url)
+	resp, authed, err := githubAPIGetConditional(url, etag)
 	if err != nil {
-		return nil, fmt.Errorf("failed to fetch release: %w", err)
+		if _, ok := AsRateLimit(err); ok {
+			return nil, "", false, err
+		}
+		return nil, "", false, fmt.Errorf("failed to fetch release: %w", err)
 	}
 	defer resp.Body.Close()
+	newETag = resp.Header.Get("ETag")
 
+	if resp.StatusCode == http.StatusNotModified {
+		return nil, newETag, true, nil
+	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, rateLimitError(resp.StatusCode, authed)
+		return nil, newETag, false, statusError(resp.StatusCode, authed)
 	}
 
-	var release Release
-	if err := json.NewDecoder(resp.Body).Decode(&release); err != nil {
-		return nil, fmt.Errorf("failed to parse release: %w", err)
+	var r Release
+	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
+		return nil, newETag, false, fmt.Errorf("failed to parse release: %w", err)
 	}
 
-	return &release, nil
+	return &r, newETag, false, nil
 }
 
 // getAssetURL returns the download URL for the current platform
@@ -406,6 +638,10 @@ func FetchReleaseByTag(tag string) (*Release, error) {
 
 	resp, authed, err := githubAPIGet(url)
 	if err != nil {
+		if rl, ok := AsRateLimit(err); ok {
+			rl.What = "release " + normalized
+			return nil, rl
+		}
 		return nil, fmt.Errorf("failed to fetch release %s: %w", normalized, err)
 	}
 	defer resp.Body.Close()
@@ -414,10 +650,7 @@ func FetchReleaseByTag(tag string) (*Release, error) {
 		return nil, fmt.Errorf("release %s not found on GitHub", normalized)
 	}
 	if resp.StatusCode != http.StatusOK {
-		if resp.StatusCode == http.StatusForbidden && !authed {
-			return nil, fmt.Errorf("GitHub API rate limit exceeded fetching release %s (anonymous limit is 60/hour). Set GITHUB_TOKEN or install/login with the gh CLI to authenticate", normalized)
-		}
-		return nil, fmt.Errorf("GitHub API returned status %d for release %s", resp.StatusCode, normalized)
+		return nil, fmt.Errorf("fetching release %s: %w", normalized, statusError(resp.StatusCode, authed))
 	}
 
 	var release Release
@@ -430,13 +663,22 @@ func FetchReleaseByTag(tag string) (*Release, error) {
 
 // CompareVersions compares two semantic versions
 // Returns: -1 if v1 < v2, 0 if v1 == v2, 1 if v1 > v2
+//
+// A pre-release ("1.16.4-switch-preview.abc") sorts BELOW its release
+// ("1.16.4"), as semver orders them: a preview controller is older than the
+// release it previews, so it never judges a remote on that release as
+// behind, and it never keeps a remote from moving to it (#2164). Two
+// pre-releases of the same core compare by their suffix.
 func CompareVersions(v1, v2 string) int {
 	// Remove 'v' prefix if present
 	v1 = strings.TrimPrefix(v1, "v")
 	v2 = strings.TrimPrefix(v2, "v")
 
-	parts1 := strings.Split(v1, ".")
-	parts2 := strings.Split(v2, ".")
+	core1, pre1 := splitPreRelease(v1)
+	core2, pre2 := splitPreRelease(v2)
+
+	parts1 := strings.Split(core1, ".")
+	parts2 := strings.Split(core2, ".")
 
 	// Pad with zeros
 	for len(parts1) < 3 {
@@ -459,7 +701,203 @@ func CompareVersions(v1, v2 string) int {
 		}
 	}
 
+	switch {
+	case pre1 == pre2:
+		return 0
+	case pre1 == "":
+		return 1 // release > pre-release of the same core
+	case pre2 == "":
+		return -1
+	}
+	return comparePreRelease(pre1, pre2)
+}
+
+// splitPreRelease separates "1.2.3-rc.1+build" into its numeric core "1.2.3"
+// and pre-release tag "rc.1". Build metadata after "+" is ignored either way.
+func splitPreRelease(v string) (core, pre string) {
+	v, _, _ = strings.Cut(v, "+")
+	core, pre, _ = strings.Cut(v, "-")
+	return core, pre
+}
+
+// ReleaseSupersedes reports whether installing release over current is an
+// upgrade. It is CompareVersions(release, current) > 0, plus one case
+// precedence alone misses: a local build ("1.16.29+local.20261018.abc") is
+// replaced by the published release of the same version (#2710).
+// CompareVersions ignores build metadata, so on its own it calls the two
+// equal and the local build would never be offered its own release. Other
+// build metadata, and a release tag that itself carries "+", stay equal.
+func ReleaseSupersedes(release, current string) bool {
+	switch CompareVersions(release, current) {
+	case 1:
+		return true
+	case 0:
+		return IsLocalBuild(current) && !strings.Contains(release, "+")
+	}
+	return false
+}
+
+// IsLocalBuild reports whether v carries the "+local" build metadata that
+// tools/dist-local stamps on unpublished builds.
+func IsLocalBuild(v string) bool {
+	_, build, ok := strings.Cut(strings.TrimSpace(v), "+")
+	return ok && (build == "local" || strings.HasPrefix(build, "local."))
+}
+
+// comparePreRelease orders two pre-release tags the way semver 2.0 §11
+// does: dot-separated identifiers compared left to right, numeric ones as
+// numbers (so rc.2 < rc.10), numeric below alphanumeric, and a tag that is
+// a prefix of the other sorts first (rc.1 < rc.1.1).
+func comparePreRelease(a, b string) int {
+	as, bs := strings.Split(a, "."), strings.Split(b, ".")
+	for i := 0; i < len(as) && i < len(bs); i++ {
+		aNum, bNum := isNumericIdentifier(as[i]), isNumericIdentifier(bs[i])
+		switch {
+		case aNum && bNum:
+			if c := compareNumericIdentifiers(as[i], bs[i]); c != 0 {
+				return c
+			}
+		case aNum:
+			return -1
+		case bNum:
+			return 1
+		default:
+			if c := strings.Compare(as[i], bs[i]); c != 0 {
+				return c
+			}
+		}
+	}
+	switch {
+	case len(as) < len(bs):
+		return -1
+	case len(as) > len(bs):
+		return 1
+	}
 	return 0
+}
+
+// isNumericIdentifier reports whether id is one or more ASCII digits.
+func isNumericIdentifier(id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, c := range id {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// compareNumericIdentifiers orders two digit strings by value without
+// converting them: leading zeros dropped, then longer is larger, then
+// lexical. No integer width is involved, so an identifier past int64
+// (a build counter, a timestamp) still sorts correctly.
+func compareNumericIdentifiers(a, b string) int {
+	a, b = strings.TrimLeft(a, "0"), strings.TrimLeft(b, "0")
+	switch {
+	case len(a) < len(b):
+		return -1
+	case len(a) > len(b):
+		return 1
+	}
+	return strings.Compare(a, b)
+}
+
+// applyCacheToInfo fills info from a cached (or just-confirmed-unchanged)
+// release: used both when the cache is still fresh and when a conditional
+// poll comes back 304 Not Modified. The cached ReleasesBehind is only used
+// when the cache was written by this same version: after an upgrade it still
+// counts how far the old binary was behind, so it is left at 0 (unknown).
+func applyCacheToInfo(info *UpdateInfo, cache *UpdateCache, currentVersion string) {
+	info.LatestVersion = cache.LatestVersion
+	info.DownloadURL = cache.DownloadURL
+	info.ReleaseURL = cache.ReleaseURL
+	info.ReleasesBehind = 0
+	if cacheWrittenBy(cache, currentVersion) {
+		info.ReleasesBehind = cache.ReleasesBehind
+	}
+	info.Available = ReleaseSupersedes(cache.LatestVersion, currentVersion)
+}
+
+// cacheIsFresh reports whether cache may answer a non-forced check at now
+// without a poll. A cache marked with a rate-limit reset (RecheckAt) stays
+// fresh until that reset, since a poll before it would only be refused
+// again, and is stale from then on, so the first check after the reset
+// polls. Otherwise it is fresh for cacheFreshFor(checkInterval).
+func cacheIsFresh(cache *UpdateCache, now time.Time) bool {
+	if !cache.RecheckAt.IsZero() {
+		return now.Before(cache.RecheckAt)
+	}
+	return now.Sub(cache.CheckedAt) < cacheFreshFor(checkInterval)
+}
+
+// maxRecheckHold caps how far ahead RecheckAt is set.
+const maxRecheckHold = time.Hour
+
+// recheckAtFor is the RecheckAt a rate-limit refusal sets: GitHub's reset
+// plus slack, a minute ahead when GitHub gave none, and never more than
+// maxRecheckHold ahead (the primary limit resets within the hour; a later
+// time comes from a clock behind GitHub's or a bogus header).
+func recheckAtFor(rl *RateLimitError) time.Time {
+	now := timeNow()
+	at := rl.ResetAt
+	if at.IsZero() {
+		at = now.Add(time.Minute)
+	}
+	at = at.Add(rateLimitResetSlack)
+	if limit := now.Add(maxRecheckHold); at.After(limit) {
+		at = limit
+	}
+	return at
+}
+
+// listRecheckAt is the RecheckAt for a cache saved after the /releases
+// listing failed: the listing's rate-limit reset, so the next check after
+// it polls again to recount ReleasesBehind and redo the publish-window
+// fallback, or zero when the listing did not fail for the rate limit.
+func listRecheckAt(listErr error) time.Time {
+	if rl, ok := AsRateLimit(listErr); ok {
+		return recheckAtFor(rl)
+	}
+	return time.Time{}
+}
+
+// rateLimitPending reports whether cache carries a rate-limit reset that
+// has not come yet.
+func rateLimitPending(cache *UpdateCache, now time.Time) bool {
+	return !cache.RecheckAt.IsZero() && now.Before(cache.RecheckAt)
+}
+
+// recordRateLimitReset marks the update cache with the time a rate-limited
+// poll may be retried (see UpdateCache.RecheckAt). Without a reset time
+// from GitHub it backs off a minute. It re-reads the cache first, so a
+// newer answer another process saved while this poll was out
+// (CheckedAt at or after pollStarted) is kept, not overwritten with this
+// process's older copy; that answer is newer than the refusal, so nothing
+// is marked. With no cache at all it writes one holding only the mark, so
+// a fresh host is held too. Save errors are ignored like every other
+// cache write.
+func recordRateLimitReset(rl *RateLimitError, currentVersion string, pollStarted time.Time) {
+	at := recheckAtFor(rl)
+	// Re-read and write under the cache lock, so no other writer's answer
+	// can land between the two.
+	unlock := lockCacheWrites()
+	defer unlock()
+	marked := UpdateCache{CurrentVersion: currentVersion}
+	if cache, err := loadCache(); err == nil && cache != nil {
+		if !cache.CheckedAt.Before(pollStarted) {
+			return
+		}
+		marked = *cache
+	}
+	marked.RecheckAt = at
+	_ = saveCacheLocked(&marked)
+}
+
+// cacheWrittenBy reports whether cache was last written by currentVersion.
+func cacheWrittenBy(cache *UpdateCache, currentVersion string) bool {
+	return strings.TrimPrefix(cache.CurrentVersion, "v") == strings.TrimPrefix(currentVersion, "v")
 }
 
 // CheckForUpdate checks if a new version is available
@@ -475,24 +913,91 @@ func CheckForUpdate(currentVersion string, forceCheck bool) (*UpdateInfo, error)
 		return info, nil
 	}
 
-	// Try to use cache first (unless force check)
-	if !forceCheck {
-		cache, err := loadCache()
-		if err == nil && time.Since(cache.CheckedAt) < checkInterval {
-			// Cache is fresh, use it
-			info.LatestVersion = cache.LatestVersion
-			info.DownloadURL = cache.DownloadURL
-			info.ReleaseURL = cache.ReleaseURL
-			info.ReleasesBehind = cache.ReleasesBehind
-			info.Available = CompareVersions(currentVersion, cache.LatestVersion) < 0
-			return info, nil
-		}
+	cache, cacheErr := loadCache()
+	haveCache := cacheErr == nil
+
+	// Try to use cache first (unless force check). A cache written by another
+	// version (the user upgraded) is polled again so ReleasesBehind is recounted.
+	if !forceCheck && haveCache && cacheIsFresh(cache, timeNow()) && cacheWrittenBy(cache, currentVersion) {
+		applyCacheToInfo(info, cache, currentVersion)
+		return info, nil
+	}
+	// A rate-limit reset still ahead holds every ordinary check, even one
+	// that would poll to recount after an upgrade: the poll would only be
+	// refused again, and a per-minute poller would spend the reset waiting
+	// on refusals.
+	if !forceCheck && haveCache && rateLimitPending(cache, timeNow()) {
+		applyCacheToInfo(info, cache, currentVersion)
+		return info, nil
 	}
 
-	// Fetch from GitHub
-	release, err := fetchLatestRelease()
+	// Poll GitHub, conditionally: an unchanged release (304) does not spend
+	// the rate limit, so the near-event-driven interval (default 90s) stays
+	// cheap between releases (#update-pull-nudge).
+	// A cached answer marked incomplete (RecheckAt: the last poll or its
+	// listing was refused) is fetched in full, not revalidated: a 304 would
+	// keep it without redoing the listing and the publish-window fallback.
+	etag := ""
+	if haveCache && cache.RecheckAt.IsZero() {
+		etag = cache.ETag
+	}
+	pollStarted := time.Now()
+	release, newETag, notModified, err := fetchLatestReleaseConditional(etag)
 	if err != nil {
+		if rl, ok := AsRateLimit(err); ok {
+			recordRateLimitReset(rl, currentVersion, pollStarted)
+		}
 		return info, err
+	}
+	if notModified {
+		if !haveCache {
+			// A 304 with no cache to fall back on cannot happen against a
+			// real server (there is nothing to compare against without
+			// sending an ETag), but stay defensive rather than panic on a
+			// nil cache.
+			return info, fmt.Errorf("GitHub reported no change but no cached release is on disk")
+		}
+		applyCacheToInfo(info, cache, currentVersion)
+		refreshed := *cache
+		var recountErr error
+		// Recount when this binary is not the one that counted, or when the
+		// last answer was incomplete (RecheckAt set: a refused poll or a
+		// refused listing).
+		recount := !cacheWrittenBy(cache, currentVersion) || !cache.RecheckAt.IsZero()
+		if recount {
+			// The release is unchanged but the count is not this binary's
+			// or is missing; recount (0 on failure, like the 200 path).
+			info.ReleasesBehind = 0
+			listETag := ""
+			if len(cache.RecentTags) > 0 {
+				listETag = cache.ReleasesETag
+			}
+			recent, newListETag, listNotModified, recentErr := fetchRecentReleasesConditional(recentReleasesLimit, listETag)
+			recountErr = recentErr
+			switch {
+			case recentErr != nil:
+			case listNotModified:
+				info.ReleasesBehind = countTagsBehind(currentVersion, cache.RecentTags)
+			default:
+				info.ReleasesBehind = CountReleasesBehind(currentVersion, recent)
+				refreshed.RecentTags = releaseTags(recent)
+			}
+			if recentErr == nil && newListETag != "" {
+				refreshed.ReleasesETag = newListETag
+			}
+			refreshed.ReleasesBehind = info.ReleasesBehind
+		}
+		refreshed.RecheckAt = time.Time{}
+		if recount {
+			refreshed.RecheckAt = listRecheckAt(recountErr)
+		}
+		refreshed.CheckedAt = time.Now()
+		refreshed.CurrentVersion = currentVersion
+		if newETag != "" {
+			refreshed.ETag = newETag
+		}
+		_ = saveCache(&refreshed) // renew freshness; ignore save errors
+		return info, nil
 	}
 
 	// Count how many releases the user is behind. A failure here is
@@ -500,7 +1005,7 @@ func CheckForUpdate(currentVersion string, forceCheck bool) (*UpdateInfo, error)
 	// Available so the standard banner renders. The same listing backs the
 	// publish-window fallback below.
 	releasesBehind := 0
-	recent, recentErr := fetchRecentReleases(recentReleasesLimit)
+	recent, listETag, _, recentErr := fetchRecentReleasesConditional(recentReleasesLimit, "")
 	if recentErr == nil {
 		releasesBehind = CountReleasesBehind(currentVersion, recent)
 	}
@@ -533,7 +1038,7 @@ func CheckForUpdate(currentVersion string, forceCheck bool) (*UpdateInfo, error)
 	info.ReleaseURL = release.HTMLURL
 	info.ReleasesBehind = releasesBehind
 	info.PublishingVersion = publishingVersion
-	info.Available = CompareVersions(currentVersion, latestVersion) < 0
+	info.Available = ReleaseSupersedes(latestVersion, currentVersion)
 
 	// Don't persist a mid-publish answer. Caching it would pin the user to the
 	// older release for a full checkInterval (an hour by default) after the real
@@ -544,96 +1049,33 @@ func CheckForUpdate(currentVersion string, forceCheck bool) (*UpdateInfo, error)
 	}
 
 	// Update cache
-	cache := &UpdateCache{
+	cache = &UpdateCache{
 		CheckedAt:      time.Now(),
 		LatestVersion:  latestVersion,
 		CurrentVersion: currentVersion,
 		DownloadURL:    downloadURL,
 		ReleaseURL:     release.HTMLURL,
 		ReleasesBehind: releasesBehind,
+		ETag:           newETag,
 	}
+	if recentErr == nil {
+		cache.ReleasesETag = listETag
+		cache.RecentTags = releaseTags(recent)
+	}
+	cache.RecheckAt = listRecheckAt(recentErr)
 	_ = saveCache(cache) // Ignore cache save errors
 
 	return info, nil
 }
 
-// CheckForUpdateAsync checks for updates in the background
-// Returns a channel that will receive the result
-func CheckForUpdateAsync(currentVersion string) <-chan *UpdateInfo {
-	ch := make(chan *UpdateInfo, 1)
-
-	go func() {
-		info, err := CheckForUpdate(currentVersion, false)
-		if err != nil {
-			// On error, return no update available
-			ch <- &UpdateInfo{Available: false, CurrentVersion: currentVersion}
-		} else {
-			ch <- info
-		}
-		close(ch)
-	}()
-
-	return ch
-}
-
-// PerformUpdate downloads and installs the latest version
-func PerformUpdate(downloadURL string) error {
-	if downloadURL == "" {
-		return fmt.Errorf("no download URL available for %s/%s", runtime.GOOS, runtime.GOARCH)
-	}
-
-	execPath, upgradeCmd, managed, err := detectHomebrewManagedInstall()
-	if err != nil {
-		return fmt.Errorf("failed to detect install type: %w", err)
-	}
-	if managed {
-		return fmt.Errorf("homebrew-managed install detected at %s; use `%s`", execPath, upgradeCmd)
-	}
-
-	// Download the release
-	fmt.Printf("Downloading from %s...\n", downloadURL)
-	client := &http.Client{Timeout: 120 * time.Second}
-	resp, err := client.Get(downloadURL)
-	if err != nil {
-		return fmt.Errorf("failed to download: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("download failed with status %d", resp.StatusCode)
-	}
-
-	// Create temp file for download
-	tmpFile, err := os.CreateTemp("", "agent-deck-update-*.tar.gz")
-	if err != nil {
-		return fmt.Errorf("failed to create temp file: %w", err)
-	}
-	tmpPath := tmpFile.Name()
-	defer os.Remove(tmpPath)
-
-	// Copy download to temp file
-	fmt.Println("Downloading...")
-	_, err = io.Copy(tmpFile, resp.Body)
-	tmpFile.Close()
-	if err != nil {
-		return fmt.Errorf("failed to save download: %w", err)
-	}
-
-	// Extract the binary from tarball
-	fmt.Println("Extracting...")
-	binaryData, err := extractBinaryFromTarGz(tmpPath)
-	if err != nil {
-		return fmt.Errorf("failed to extract: %w", err)
-	}
-
-	return installSelfUpdateBinary(execPath, binaryData)
-}
-
 // PerformVerifiedUpdate downloads, verifies, extracts, and installs a release
 // binary for the requested platform. It fails closed: checksum download,
 // missing-entry, or hash mismatch errors occur before the installed binary is
-// touched.
-func PerformVerifiedUpdate(release *Release, goos, goarch string) error {
+// touched. When it replaces the binary it records the path and time on rec
+// (nil records nothing), so the caller can log the flip it made.
+func PerformVerifiedUpdate(release *Release, goos, goarch string, rec *FlipRecorder) (err error) {
+	done := optiming.StartResult("update.install")
+	defer func() { done(err != nil) }()
 	execPath, upgradeCmd, managed, err := detectHomebrewManagedInstall()
 	if err != nil {
 		return fmt.Errorf("failed to detect install type: %w", err)
@@ -643,37 +1085,86 @@ func PerformVerifiedUpdate(release *Release, goos, goarch string) error {
 	}
 
 	fmt.Printf("Downloading and verifying %s/%s release binary...\n", goos, goarch)
-	binaryData, err := DownloadVerifiedBinary(release, goos, goarch)
+	binaryData, err := DownloadVerifiedBinaryContext(context.Background(), release, goos, goarch, terminalProgress())
 	if err != nil {
 		return fmt.Errorf("download/verify failed: %w", err)
 	}
 
-	return installSelfUpdateBinary(execPath, binaryData)
+	return installSelfUpdateBinary(execPath, binaryData, rec)
 }
 
-func installSelfUpdateBinary(execPath string, binaryData []byte) error {
-	// Create temp file for new binary
-	newBinaryPath := execPath + ".new"
-	if err := os.WriteFile(newBinaryPath, binaryData, 0755); err != nil {
+// InstallPathNotWritableError says the running user cannot replace the
+// binary at Path: a root-owned /usr/local/bin/agent-deck, typically. It is
+// returned instead of a bare EACCES so the self-update, the controller-driven
+// remote deploy and the unattended sweep all report the same remedy (#2164).
+type InstallPathNotWritableError struct {
+	Path string
+	User string
+}
+
+func (e *InstallPathNotWritableError) Error() string {
+	return fmt.Sprintf("install path %s is not writable by %s; move the binary to ~/.local/bin and leave a symlink at %s, or run the update with sudo",
+		e.Path, e.User, e.Path)
+}
+
+// currentUserName names the user for InstallPathNotWritableError.
+func currentUserName() string {
+	if u, err := user.Current(); err == nil && u.Username != "" {
+		return u.Username
+	}
+	if name := os.Getenv("USER"); name != "" {
+		return name
+	}
+	return fmt.Sprintf("uid %d", os.Getuid())
+}
+
+func installSelfUpdateBinary(execPath string, binaryData []byte, rec *FlipRecorder) (err error) {
+	// Serialize installers: a second caller waits for the first, then
+	// installs on top of it (or reports "update already in progress").
+	unlock, err := acquireInstallLock(execPath)
+	if err != nil {
+		if errors.Is(err, fs.ErrPermission) {
+			return &InstallPathNotWritableError{Path: execPath, User: currentUserName()}
+		}
+		return err
+	}
+	defer func() {
+		if cerr := unlock(); cerr != nil {
+			err = errors.Join(err, fmt.Errorf("failed to close install lock: %w", cerr))
+		}
+	}()
+
+	// Stage the new binary under a name unique to this process, then rename
+	// it over the target. rename(2) replaces atomically, so the binary is
+	// never missing and never half written.
+	tmp, err := os.CreateTemp(filepath.Dir(execPath), filepath.Base(execPath)+".new-*")
+	if err != nil {
+		if errors.Is(err, fs.ErrPermission) {
+			return &InstallPathNotWritableError{Path: execPath, User: currentUserName()}
+		}
 		return fmt.Errorf("failed to write new binary: %w", err)
 	}
-
-	// Backup old binary
-	oldBinaryPath := execPath + ".old"
-	if err := os.Rename(execPath, oldBinaryPath); err != nil {
+	newBinaryPath := tmp.Name()
+	_, werr := tmp.Write(binaryData)
+	if cerr := tmp.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr == nil {
+		werr = os.Chmod(newBinaryPath, 0o755)
+	}
+	if werr != nil {
 		os.Remove(newBinaryPath)
-		return fmt.Errorf("failed to backup old binary: %w", err)
+		return fmt.Errorf("failed to write new binary: %w", werr)
 	}
 
-	// Move new binary into place
 	if err := os.Rename(newBinaryPath, execPath); err != nil {
-		// Try to restore old binary
-		_ = os.Rename(oldBinaryPath, execPath)
+		os.Remove(newBinaryPath)
+		if errors.Is(err, fs.ErrPermission) {
+			return &InstallPathNotWritableError{Path: execPath, User: currentUserName()}
+		}
 		return fmt.Errorf("failed to install new binary: %w", err)
 	}
-
-	// Remove old binary
-	os.Remove(oldBinaryPath)
+	rec.Record(execPath, time.Now())
 
 	// Invalidate update cache so the banner dismisses in any running TUI
 	InvalidateCache()
@@ -720,10 +1211,20 @@ func DetectHomebrewManagedInstall() (execPath string, upgradeCmd string, managed
 	if err != nil {
 		return "", "", false, err
 	}
-	execPath, err = filepath.EvalSymlinks(execPath)
+	resolved, err := filepath.EvalSymlinks(execPath)
 	if err != nil {
-		return "", "", false, err
+		// A concurrent install may have renamed the running binary to
+		// <path>.old and removed it; the install target is <path>.
+		base, ok := strings.CutSuffix(execPath, ".old")
+		if !ok {
+			return "", "", false, err
+		}
+		resolved, err = filepath.EvalSymlinks(base)
+		if err != nil {
+			return "", "", false, err
+		}
 	}
+	execPath = resolved
 	upgradeCmd, managed = HomebrewUpgradeHint(execPath)
 	return execPath, upgradeCmd, managed, nil
 }
@@ -735,11 +1236,28 @@ type ChangelogEntry struct {
 	Content string
 }
 
-// FetchChangelog fetches the CHANGELOG.md from GitHub
+// ChangelogEnv overrides where the changelog is read from: an http(s) URL
+// or a local file path. Unset means the CHANGELOG.md on GitHub main.
+const ChangelogEnv = "AGENTDECK_CHANGELOG_URL"
+
+// FetchChangelog fetches the CHANGELOG.md from GitHub, or from the URL or
+// file ChangelogEnv names.
 func FetchChangelog() (string, error) {
 	url := fmt.Sprintf("https://raw.githubusercontent.com/%s/main/CHANGELOG.md", GitHubRepo)
+	if src := strings.TrimSpace(os.Getenv(ChangelogEnv)); src != "" {
+		if !strings.HasPrefix(src, "http://") && !strings.HasPrefix(src, "https://") {
+			data, err := os.ReadFile(strings.TrimPrefix(src, "file://")) // #nosec G304 -- operator-set override
+			if err != nil {
+				return "", fmt.Errorf("failed to read changelog: %w", err)
+			}
+			return string(data), nil
+		}
+		url = src
+	}
 
 	client := &http.Client{Timeout: 10 * time.Second}
+	// #nosec G704 -- url is the fixed GitHub CHANGELOG URL, or the
+	// AGENTDECK_CHANGELOG_URL the operator set (tests, the sandbox simulation).
 	resp, err := client.Get(url)
 	if err != nil {
 		return "", fmt.Errorf("failed to fetch changelog: %w", err)
@@ -856,13 +1374,9 @@ func FormatChangelogForDisplay(entries []ChangelogEntry) string {
 			if strings.HasPrefix(line, "### ") {
 				section := strings.TrimPrefix(line, "### ")
 				sb.WriteString(fmt.Sprintf("\n  [%s]\n", section))
-			} else if strings.HasPrefix(line, "- ") {
-				sb.WriteString(fmt.Sprintf("  %s\n", line))
-			} else if strings.HasPrefix(line, "  ") {
-				// Nested content
-				sb.WriteString(fmt.Sprintf("  %s\n", line))
 			} else {
-				// Preserve unrecognized non-empty lines (e.g. plain text paragraphs)
+				// Bullets, nested content and plain text paragraphs are all
+				// kept, indented one level.
 				sb.WriteString(fmt.Sprintf("  %s\n", line))
 			}
 		}
@@ -870,16 +1384,6 @@ func FormatChangelogForDisplay(entries []ChangelogEntry) string {
 
 	sb.WriteString("\n━━━━━━━━━━━━━━━━━━\n")
 	return sb.String()
-}
-
-// extractBinaryFromTarGz extracts the agent-deck binary from a .tar.gz file.
-func extractBinaryFromTarGz(tarPath string) ([]byte, error) {
-	file, err := os.Open(tarPath)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-	return extractBinaryFromTarGzReader(file)
 }
 
 // extractBinaryFromTarGzBytes extracts the agent-deck binary from an in-memory

@@ -29,12 +29,17 @@ Use `.github/PULL_REQUEST_TEMPLATE.md` verbatim. Required sections, by exact hea
 The last line of the PR body is an HTML comment the intake tooling parses:
 
 ```
-<!-- gate:ai=<human|assisted|authored> model=<name-or-unsure> intent=<yes|no> -->
+<!-- gate:ai=<human|assisted|authored> model=<name-or-unsure> model_src=<session|env|reported|none> tool=<name> agent-deck=<version> intent=<yes|no> -->
 ```
 
-- `ai`: `human`, `assisted`, or `authored`, matching the checked box above.
+- `ai`: `human`, `assisted`, or `authored`, matching the checked box above. This is the human's claim; an agent may propose it, the human ticks it.
 - `model`: the primary model id (e.g. `claude-opus-4-x`, `gpt-5-codex`) or `unsure`. Use `none` when `ai=human`.
+- `model_src`: where `model` came from: `session` (the agent-deck session), `env` (the environment), `reported` (typed by a person), or `none` (no source, so `model=unsure`).
+- `tool`: the coding tool (e.g. `claude-code`, `codex`), or `unsure`.
+- `agent-deck`: the agent-deck version that wrote the marker, or `unsure`.
 - `intent`: `yes` if the "What actually bothered you" section carries a real human ask, else `no`.
+
+`model`, `model_src`, `tool` and `agent-deck` must match `^[a-z0-9._-]{1,40}$`. `skills/agent-deck/scripts/contributing/self-check.sh --pr-body` writes this marker. The older three-field marker (`ai`, `model`, `intent` only) is still accepted. The three new fields are read once the `pr-check` change lands; until your checkout's `self-check.sh` has `--pr-body`, use the three-field form.
 
 The visible sections are authoritative; the marker is a parse-stable confirmation. A blank marker never blocks, but a filled one speeds routing.
 
@@ -67,7 +72,7 @@ My human asked: "opencode sessions always show running in the deck even after th
 ## Checklist
 - [x] Targeted diff: one problem, no unrelated changes
 - [x] Tests added or updated for new behavior
-- [x] Test suite passes sandboxed: `HOME=$(mktemp -d) XDG_CONFIG_HOME= XDG_DATA_HOME= XDG_CACHE_HOME= go test ./...`
+- [x] Test suite passes sandboxed, inside a container: run `skills/agent-deck/scripts/contributing/self-check.sh`, which prints the Docker command (never `go test` on your host)
 - [x] CHANGELOG.md untouched (entries are added at landing)
 - [x] AI-assisted? Disclosed above, with validation evidence, and I can answer questions about the code
 - [x] "Allow edits from maintainers" is enabled
@@ -103,13 +108,16 @@ And before pushing code:
 ```bash
 gofmt -l ./cmd ./internal            # must print nothing
 go vet ./...
-HOME=$(mktemp -d) XDG_CONFIG_HOME= XDG_DATA_HOME= XDG_CACHE_HOME= go test ./...
+FULL_TESTS=1 skills/agent-deck/scripts/contributing/self-check.sh pr-body.md
 ```
+
+Never run `go test` on your host: agent-deck tests start real tmux servers and processes. `self-check.sh` refuses to run it outside a container and prints the exact `docker run` command that reruns the check, sandboxed `go test` included, inside a throwaway container. Run that command and open only when it ends with `Ready to open`.
 
 ## House rules an agent must respect
 
 - Maximum 5 open PRs per author at a time.
-- Diffs over ~3000 added lines need a linked issue or Discussion first.
+- Size: a first PR with more than 50 changed files, or more than 3,000 added lines outside tests and docs, is returned unless its linked issue has the `size-ok` label. Agree the shape in an issue first.
+- Fix PRs (title `fix...`, or closing a `bug` issue) need a regression test that fails on the base; see `.github/workflows/fix-regression-gate.yml` and step 4 of the [contributor checklist](../skills/agent-deck/references/contributing.md).
 - One problem per PR. Never edit CHANGELOG.md.
 - Never mark `CRITICAL`/`SECURITY` without a concrete repro; real security issues go through [SECURITY.md](../SECURITY.md), not a public PR.
 - Merges are always human. Validation results arrive as a structured comment within about a day.

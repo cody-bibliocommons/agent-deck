@@ -11,10 +11,14 @@ const req = createRequire(import.meta.url)
 const aliasFor = (spec) => req.resolve(spec)
 
 export default defineConfig({
-  // Vite root stays at tests/web/ so node_modules resolution works for
-  // bare specifiers (preact, htm/preact, @preact/signals). The component
-  // sources live one directory up; fs.allow is widened to the repo root.
-  root: import.meta.dirname,
+  // Vite root is the repo root. Unit tests load component sources with
+  // relative dynamic imports ('../../../internal/web/...'). Vitest 4 resolves
+  // those against the root-relative URL of the test file, so a tests/web root
+  // clamps them to '/internal/...' and they fail to load. Bare specifiers
+  // (preact, htm/preact, @preact/signals) still resolve from tests/web via the
+  // alias map below; cacheDir stays under tests/web/node_modules.
+  root: repoRoot,
+  cacheDir: resolve(import.meta.dirname, 'node_modules', '.vite'),
   server: {
     fs: {
       allow: [repoRoot],
@@ -23,12 +27,17 @@ export default defineConfig({
   test: {
     globals: true,
     environment: 'jsdom',
-    setupFiles: ['./helpers/setup.js'],
-    include: ['unit/**/*.test.js'],
+    setupFiles: [resolve(import.meta.dirname, 'helpers', 'setup.js')],
+    include: ['tests/web/unit/**/*.test.js'],
+    server: {
+      deps: {
+        inline: ['@testing-library/preact'],
+      },
+    },
     coverage: {
       provider: 'v8',
       reporter: ['text', 'html', 'lcov'],
-      reportsDirectory: './coverage',
+      reportsDirectory: resolve(import.meta.dirname, 'coverage'),
       include: [resolve(repoRoot, 'internal/web/static/app/**/*.js')],
       exclude: [
         resolve(repoRoot, 'internal/web/static/app/main.js'),
@@ -36,6 +45,7 @@ export default defineConfig({
     },
   },
   resolve: {
+    dedupe: ['preact', 'preact/hooks', '@preact/signals'],
     // Bare specifiers used by component sources need to resolve to the
     // tests/web/node_modules tree because the components live outside
     // tests/web/ and Vite's bare-specifier resolver walks UP from the
@@ -53,12 +63,18 @@ export default defineConfig({
     // subpath entry must precede its bare parent. This stayed latent until the
     // first test imported a module that pulls in preact/hooks.
     alias: {
+      'preact/test-utils': aliasFor('preact/test-utils'),
       'preact/hooks': aliasFor('preact/hooks'),
+      'preact/test-utils': aliasFor('preact/test-utils'),
       'preact/jsx-runtime': aliasFor('preact/jsx-runtime'),
       'preact': aliasFor('preact'),
       'htm/preact': aliasFor('htm/preact'),
       '@preact/signals': aliasFor('@preact/signals'),
       '@preact/signals-core': aliasFor('@preact/signals-core'),
+      // xterm ships via the index.html import map, not npm; see helpers/xtermStub.js.
+      '@xterm/xterm': resolve(import.meta.dirname, 'helpers', 'xtermStub.js'),
+      '@xterm/addon-fit': resolve(import.meta.dirname, 'helpers', 'xtermStub.js'),
+      '@xterm/addon-webgl': resolve(import.meta.dirname, 'helpers', 'xtermStub.js'),
     },
   },
 })

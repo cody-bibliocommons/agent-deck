@@ -2,7 +2,7 @@
 
 A pipeline that lets an agent-deck conductor analyze its own past conversation transcripts to surface bugs, recurring patterns, capability discoveries, and improvement opportunities — then file the actionable ones as GitHub issues with privacy guards.
 
-This document is the deep-dive. The [SKILL.md "Self-Improvement"](../SKILL.md) section has the quick-start.
+This document is the deep-dive. The ["Self-Improvement" section of autonomy.md](autonomy.md#self-improvement) has the quick-start.
 
 ## What it produces
 
@@ -17,6 +17,7 @@ Per conductor, in `~/.agent-deck/conductor/<name>/`:
 
 ## Architecture — 4 phases
 
+<!-- docsgen:ignore-start: a diagram, not commands -->
 ```
    PHASE 0  Manifest build       Python, no LLM         discover transcripts
    PHASE 1  Distill              Python, no LLM         ~30× compression
@@ -25,6 +26,7 @@ Per conductor, in `~/.agent-deck/conductor/<name>/`:
    PHASE 3  Synthesize           agent-deck session     merge → FINDINGS.md
    PHASE 4  Curate / file        manual + scripts       FINDINGS → issues
 ```
+<!-- docsgen:ignore-end -->
 
 All LLM work happens in spawned agent-deck sessions — never via direct Anthropic SDK. The orchestrator (`run-analyzers.sh`) drives sequential, paced spawning with `--wait` per session, manifest-based resume on failure, and 30s pacing between launches.
 
@@ -132,7 +134,7 @@ Compiled from the first end-to-end run (May 2026, 7 conductors, 83 transcripts):
 
 ## Script reference
 
-All scripts live in `scripts/self-improvement/` relative to this skill. Resolve paths via `$SKILL_DIR/scripts/self-improvement/` (see [SKILL.md Script Path Resolution](../SKILL.md)).
+All scripts live in `scripts/self-improvement/` relative to this skill. Resolve paths via `$SKILL_DIR/scripts/self-improvement/` (see [SKILL.md Scripts](../SKILL.md#scripts)).
 
 | Script | Purpose |
 |---|---|
@@ -174,6 +176,6 @@ Subsequent runs on the same conductor are cheaper — manifest resume means only
 
 ## Related capabilities
 
-- [Conductor setup](../SKILL.md) for setting up the conductor home this analyzes
+- [Conductor setup](conductors.md) for setting up the conductor home this analyzes
 - [`launch-subagent.sh`](../scripts/launch-subagent.sh) for the spawning primitive
 - Per-conductor `state.json` / `LEARNINGS.md` / `task-log.md` survive Claude Code compaction and feed into the distiller's input

@@ -2,12 +2,15 @@ package ui
 
 import (
 	"fmt"
+	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/asheshgoplani/agent-deck/internal/session"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 )
 
 var (
@@ -39,13 +42,18 @@ type Search struct {
 	height         int
 	visible        bool
 	allItems       []*session.Instance
-	switchToGlobal bool   // Flag to signal switch to global search
-	scopedGroup    string // Non-empty => filter items to this exact GroupPath (v1.7.60)
+	remoteItems    []*session.Instance                    // stand-ins for remote sessions, in remote-name order
+	remoteRefs     map[*session.Instance]remoteRef        // stand-in -> the remote session it stands for
+	remoteSrc      map[string][]session.RemoteSessionInfo // what the stand-ins were built from, nil when none; kept as given, so pass a copy (searchRemoteSnapshot's is one), as the live h.remoteSessions would compare equal and miss refreshes
+	switchToGlobal bool                                   // Flag to signal switch to global search
+	scopedGroup    string                                 // Non-empty => filter items to this exact GroupPath (v1.7.60)
+	notice         string                                 // why G landed here instead of Recall; drawn under the input until Hide
+	localOnly      bool                                   // SetRemoteItems adds nothing until Hide (G fallback, Alt+/ with no group)
 }
 
 // NewSearch creates a new search overlay
 func NewSearch() *Search {
-	ti := textinput.New()
+	ti := newTextInput()
 	ti.Placeholder = "Search sessions..."
 	ti.Focus()
 	ti.CharLimit = 100
@@ -57,6 +65,114 @@ func NewSearch() *Search {
 		cursor:  0,
 		visible: false,
 	}
+}
+
+// remoteRef names the remote session a search stand-in was built from.
+type remoteRef struct {
+	remote string
+	info   session.RemoteSessionInfo
+}
+
+// SetLocalOnly keeps remote sessions out of this opening of the overlay,
+// background refills included, and drops any already set. Hide clears it.
+func (s *Search) SetLocalOnly() {
+	s.localOnly = true
+	s.SetRemoteItems(nil)
+}
+
+// SetRemoteItems sets the remote sessions to search through, keyed by remote
+// name, and filters again, so a remote poll can refill an open overlay. The
+// query stays, and so does the selected session (a remote one by remote and
+// ID, a local one by instance); when it is gone the cursor keeps its index,
+// moved up when the results shrank. nil clears them; with nothing to set or
+// clear, or the same sessions as last time, it does nothing.
+func (s *Search) SetRemoteItems(remotes map[string][]session.RemoteSessionInfo) {
+	item := s.selectedItem()
+	ref, wasRemote := s.remoteRefs[item]
+	if !s.setRemoteItems(remotes) {
+		return
+	}
+	cursor := s.cursor
+	s.updateResults()
+	for i, r := range s.results {
+		got, isRemote := s.remoteRefs[r]
+		if (wasRemote && isRemote && got.remote == ref.remote && r.ID == ref.info.ID) || (!wasRemote && r == item) {
+			s.cursor = i
+			return
+		}
+	}
+	s.cursor = min(cursor, max(len(s.results)-1, 0))
+}
+
+// setRemoteItems replaces the remote stand-ins without filtering and reports
+// whether there were any before or after. Given the same sessions as last
+// time (sameSearchRemotes), it keeps the stand-ins and reports false.
+// Archived sessions are left out (the list never shows their rows), and so
+// is everything while the search is scoped to a local group or local-only. A
+// stand-in's status is the bucket the tree's status filter puts the remote
+// row in (remoteMatchesStatus), so the status words find the rows that
+// filter shows.
+func (s *Search) setRemoteItems(remotes map[string][]session.RemoteSessionInfo) bool {
+	if s.scopedGroup != "" || s.localOnly || len(remotes) == 0 {
+		remotes = nil
+	}
+	if sameSearchRemotes(s.remoteSrc, remotes) {
+		return false
+	}
+	had := len(s.remoteItems) > 0
+	s.remoteItems = nil
+	s.remoteRefs = nil
+	s.remoteSrc = remotes
+	if remotes == nil {
+		return had
+	}
+	names := make([]string, 0, len(remotes))
+	for name := range remotes {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	s.remoteRefs = make(map[*session.Instance]remoteRef)
+	for _, name := range names {
+		for _, rs := range remotes[name] {
+			if rs.Archived {
+				continue
+			}
+			inst := &session.Instance{
+				ID:          rs.ID,
+				Title:       rs.Title,
+				ProjectPath: rs.Path,
+				GroupPath:   rs.Group,
+				Tool:        rs.Tool,
+				Status:      statusBucket(session.Status(rs.Status)),
+			}
+			s.remoteItems = append(s.remoteItems, inst)
+			s.remoteRefs[inst] = remoteRef{remote: name, info: rs}
+		}
+	}
+	return had || len(s.remoteItems) > 0
+}
+
+// sameSearchRemotes reports whether a and b hold the same remote sessions in
+// the same order, comparing only the fields setRemoteItems and the Enter jump
+// read, so a poll that changed nothing the search shows skips the refill.
+func sameSearchRemotes(a, b map[string][]session.RemoteSessionInfo) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for name, la := range a {
+		lb, ok := b[name]
+		if !ok || len(la) != len(lb) {
+			return false
+		}
+		for i := range la {
+			x, y := &la[i], &lb[i]
+			if x.ID != y.ID || x.Title != y.Title || x.Path != y.Path || x.Group != y.Group ||
+				x.Tool != y.Tool || x.Status != y.Status || x.Archived != y.Archived {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // SetItems sets the full list of items to search through. When a group scope
@@ -78,6 +194,13 @@ func (s *Search) SetItems(items []*session.Instance) {
 	s.updateResults()
 }
 
+// SetNotice sets a warning line drawn under the input for as long as the
+// overlay is open (G with the Recall index closed). Hide clears it, so a
+// later `/` opens the plain filter.
+func (s *Search) SetNotice(notice string) {
+	s.notice = notice
+}
+
 // SetScopedGroup restricts SetItems to a single group path. Pass "" to clear.
 func (s *Search) SetScopedGroup(groupPath string) {
 	s.scopedGroup = groupPath
@@ -89,8 +212,10 @@ func (s *Search) SetSize(width, height int) {
 	s.height = height
 }
 
-// Show makes the search overlay visible
+// Show opens a fresh search, without retaining the previous query or selection.
 func (s *Search) Show() {
+	s.input.Reset()
+	s.updateResults()
 	s.visible = true
 	s.input.Focus()
 	s.switchToGlobal = false
@@ -110,6 +235,8 @@ func (s *Search) Hide() {
 	s.visible = false
 	s.input.Blur()
 	s.scopedGroup = ""
+	s.notice = ""
+	s.localOnly = false
 }
 
 // IsVisible returns whether the search overlay is visible
@@ -117,8 +244,24 @@ func (s *Search) IsVisible() bool {
 	return s.visible
 }
 
-// Selected returns the currently selected item
+// Selected returns the currently selected local session, or nil when
+// nothing or a remote session (see SelectedRemote) is selected.
 func (s *Search) Selected() *session.Instance {
+	item := s.selectedItem()
+	if _, remote := s.remoteRefs[item]; remote {
+		return nil
+	}
+	return item
+}
+
+// SelectedRemote returns the remote name and session of the selected result
+// when it is a remote session.
+func (s *Search) SelectedRemote() (string, session.RemoteSessionInfo, bool) {
+	ref, ok := s.remoteRefs[s.selectedItem()]
+	return ref.remote, ref.info, ok
+}
+
+func (s *Search) selectedItem() *session.Instance {
 	if len(s.results) == 0 {
 		return nil
 	}
@@ -179,10 +322,18 @@ func (s *Search) Update(msg tea.Msg) (*Search, tea.Cmd) {
 	return s, nil
 }
 
-// updateResults filters the items based on the current input
+// updateResults filters the items based on the current input. Local and
+// remote sessions are filtered in one list, local first and then the remotes
+// in name order: FilterByQuery ranks by match distance with a stable sort, so
+// a closer remote match comes before a weaker local one, and equal matches
+// keep local first, then remote-name order.
 func (s *Search) updateResults() {
-	query := s.input.Value()
-	s.results = session.FilterByQuery(s.allItems, query)
+	items := s.allItems
+	if len(s.remoteItems) > 0 {
+		items = make([]*session.Instance, 0, len(s.allItems)+len(s.remoteItems))
+		items = append(append(items, s.allItems...), s.remoteItems...)
+	}
+	s.results = append([]*session.Instance(nil), session.FilterByQuery(items, s.input.Value())...)
 	s.cursor = 0
 }
 
@@ -198,32 +349,38 @@ func (s *Search) View() string {
 		Bold(true).
 		Render("🔍 Local Search (Agent Deck sessions)")
 
-	// Build search input box
-	searchBox := searchBoxStyle.Render(s.input.View())
+	// Build search input box at a fixed width. If the box's total width
+	// (border + padding) exceeds the overlay's content budget, lipgloss
+	// hard-wraps the border line and splits a corner glyph onto its own row.
+	overlayWidth := searchOverlayWidth(s.width)
+	innerWidth := overlayWidth - overlayStyle.GetHorizontalFrameSize() - searchBoxStyle.GetHorizontalFrameSize()
+	innerWidth = max(innerWidth, 10)
+	// The field draws its prompt, Width cells of text and the cursor cell
+	// inside the box's padding; setTextInputWidth re-windows a long query
+	// when the overlay narrows (#3494).
+	setTextInputWidth(&s.input, max(innerWidth-searchBoxStyle.GetHorizontalPadding()-cellWidth(s.input.Prompt)-1, 1))
+	searchBox := searchBoxStyle.Width(innerWidth).Render(s.input.View())
 
-	// Build results list
-	var resultsStr strings.Builder
-	maxResults := 10
-	if len(s.results) > maxResults {
-		s.results = s.results[:maxResults]
+	// Build results list, one row per result: the ten-row window follows the
+	// cursor, and on a short terminal renderFittedDialog scrolls these rows
+	// around it.
+	const maxResults = 10
+	start := 0
+	if s.cursor >= maxResults {
+		start = s.cursor - maxResults + 1
 	}
-
-	for i, item := range s.results {
-		var line string
-		if i == s.cursor {
-			line = selectedResultStyle.Render("› " + item.Title + " (" + item.Tool + ")")
-		} else {
-			line = resultItemStyle.Render("  " + item.Title + " (" + item.Tool + ")")
-		}
-		resultsStr.WriteString(line)
-		if i < len(s.results)-1 {
-			resultsStr.WriteString("\n")
-		}
+	end := min(start+maxResults, len(s.results))
+	resultRows := make([]string, 0, end-start)
+	for i := start; i < end; i++ {
+		resultRows = append(resultRows, renderSearchResult(s.results[i], s.remoteRefs[s.results[i]].remote, i == s.cursor, overlayWidth-overlayStyle.GetHorizontalFrameSize()-resultItemStyle.GetHorizontalFrameSize()))
+	}
+	if len(resultRows) == 0 {
+		resultRows = []string{""}
 	}
 
 	// Show count
 	countStr := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("241")).
+		Foreground(ColorTextDim).
 		Render("  " + formatCount(len(s.results)))
 
 	// Show filter hint when search is empty
@@ -234,32 +391,94 @@ func (s *Search) View() string {
 			Italic(true).
 			Render("  Tip: waiting / running / idle to filter by status")
 	}
-
-	// Keyboard shortcuts hint
-	keysHint := lipgloss.NewStyle().
-		Foreground(ColorComment).
-		Render("  [Enter] Select  [↑↓] Navigate  [Tab] Global  [Esc] Cancel")
-
-	// Combine everything
-	var content string
-	if hintStr != "" {
-		content = header + "\n\n" + searchBox + "\n" + hintStr + "\n\n" + resultsStr.String() + "\n" + countStr + "\n" + keysHint
-	} else {
-		content = header + "\n\n" + searchBox + "\n\n" + resultsStr.String() + "\n" + countStr + "\n" + keysHint
-	}
-
-	// Wrap in overlay box - responsive width
-	overlayWidth := 60
-	if s.width > 0 && s.width < overlayWidth+10 {
-		overlayWidth = s.width - 10
-		if overlayWidth < 30 {
-			overlayWidth = 30
+	// The notice (why G opened this overlay) stays for as long as it is
+	// open; the footer would be hidden behind the overlay.
+	if s.notice != "" {
+		notice := lipgloss.NewStyle().
+			Foreground(ColorWarning).
+			Width(innerWidth + searchBoxStyle.GetHorizontalFrameSize()).
+			Render("⚠ " + s.notice)
+		if hintStr != "" {
+			hintStr = notice + "\n" + hintStr
+		} else {
+			hintStr = notice
 		}
 	}
-	overlay := overlayStyle.Width(overlayWidth).Render(content)
+
+	// Keyboard shortcuts hint, on at most two rows broken between hints so
+	// "[Esc] Cancel" never wraps onto a line of its own; [↑↓] Navigate drops
+	// out only when even two rows are too narrow.
+	keys := renderDialogFooterRows(overlayWidth-overlayStyle.GetHorizontalPadding(), 2, "  ",
+		[]string{"  [Enter] Select", "[↑↓] Navigate", "[Tab] Global", "[Esc] Cancel"}, 1)
+	keysHint := lipgloss.NewStyle().
+		Foreground(ColorComment).
+		Render(glueBracketHintGroups(keys))
+
+	// Combine everything
+	head := []string{header, "", searchBox}
+	if hintStr != "" {
+		head = append(head, hintStr)
+	}
+	sections := dialogSections{
+		head:  append(head, ""),
+		body:  resultRows,
+		focus: s.cursor - start,
+		foot:  []string{countStr, keysHint},
+	}
+
+	// Wrap in overlay box - responsive width, never taller than the screen
+	overlay := renderFittedDialog(overlayStyle.Width(overlayWidth), centeredDialogHeight(s.height), sections)
 
 	// Center in the screen
 	return centerInScreen(overlay, s.width, s.height)
+}
+
+// renderSearchResult draws one result row; remote is the remote's name for a
+// remote session ("" for a local one) and ends the name, so a middle cut keeps it.
+func renderSearchResult(item *session.Instance, remote string, selected bool, width int) string {
+	name := item.Title + " (" + item.Tool + ")"
+	if remote != "" {
+		name += " @" + remote
+	}
+	group := item.GroupPath
+	if group == "" {
+		group = session.DefaultGroupPath
+	}
+	pathTail := filepath.Base(strings.TrimRight(item.ProjectPath, string(filepath.Separator)))
+	if item.ProjectPath == "" {
+		pathTail = "?"
+	}
+	// Give the title the row first. Metadata uses the remaining space and
+	// disappears only when even its shortest useful form cannot fit.
+	available := max(1, width-4)
+	if cellWidth(name) > available {
+		keep := available - 1
+		head := keep / 2
+		name = ansi.Cut(name, 0, head) + "…" + ansi.Cut(name, cellWidth(name)-(keep-head), cellWidth(name))
+	}
+	meta := ""
+	if budget := available - cellWidth(name); budget >= 5 {
+		meta = "  " + cellTruncate(group+" · "+pathTail, budget-2, "…")
+	}
+	prefix := "  "
+	if selected {
+		prefix = "› "
+		meta = lipgloss.NewStyle().Foreground(ColorBg).Background(ColorAccent).Faint(true).Render(meta)
+		return selectedResultStyle.Render(prefix + name + meta)
+	}
+	meta = lipgloss.NewStyle().Foreground(ColorComment).Render(meta)
+	return resultItemStyle.Render(prefix + name + meta)
+}
+
+// searchOverlayWidth returns the responsive overlay width for a screen width:
+// 60 up to 80 columns, growing on a wider terminal (scaledDialogWidth) so a
+// result keeps its group and project on the row.
+func searchOverlayWidth(screenWidth int) int {
+	preferred := scaledDialogWidth(60, dialogMaxWidth, screenWidth)
+	if screenWidth > 0 && screenWidth < preferred+10 {
+		return max(screenWidth-10, 30)
+	}
+	return preferred
 }
 
 // formatCount formats the result count
@@ -311,4 +530,13 @@ func centerInScreen(content string, screenWidth, screenHeight int) string {
 	}
 
 	return result.String()
+}
+
+// restylePlaceholders re-applies the palette's placeholder colour to the
+// inputs this Search keeps, after a live theme switch.
+func (s *Search) restylePlaceholders() {
+	if s == nil {
+		return
+	}
+	restyleTextInput(&s.input)
 }

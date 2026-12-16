@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/asheshgoplani/agent-deck/internal/sandboxguard"
 )
 
 const AppDirName = "agent-deck"
@@ -29,24 +31,6 @@ var (
 	unsafeTestPathWarnMu   sync.Mutex
 	unsafeTestPathWarnSink io.Writer = os.Stderr
 )
-
-func setUnsafeTestPathWarnSink(w io.Writer) func() {
-	unsafeTestPathWarnMu.Lock()
-	prev := unsafeTestPathWarnSink
-	unsafeTestPathWarnSink = w
-	unsafeTestPathWarnMu.Unlock()
-	return func() {
-		unsafeTestPathWarnMu.Lock()
-		unsafeTestPathWarnSink = prev
-		unsafeTestPathWarnMu.Unlock()
-	}
-}
-
-func resetUnsafeTestPathWarnOnce() {
-	unsafeTestPathWarnMu.Lock()
-	unsafeTestPathWarnOnce = sync.Once{}
-	unsafeTestPathWarnMu.Unlock()
-}
 
 func homeDir() (string, error) {
 	home, err := os.UserHomeDir()
@@ -122,6 +106,13 @@ func underIsolatedRoot(resolved string) bool {
 func ensureSafeForTest(resolved string) error {
 	if !testing.Testing() {
 		return nil
+	}
+	// The HOME the test binary started with is a real home too, even when it
+	// is not the passwd home (a sandbox that runs tests with HOME=/tmp/home).
+	// sandboxguard captured it before any TestMain could swap it.
+	if err := sandboxguard.Check("agent-deck path", resolved); err != nil {
+		warnUnsafeTestPathOnce(resolved)
+		return fmt.Errorf("agentpaths: %w (2026-06-04 data-loss incident, S4)", err)
 	}
 	// Honor the marker testutil.IsolateHome (internal/testutil/homeenv.go)
 	// sets once it has swapped HOME+XDG — but only for a path that actually
@@ -217,6 +208,34 @@ func cleanLocal(name string) (string, error) {
 		return "", fmt.Errorf("path must be local: %q", name)
 	}
 	return cleaned, nil
+}
+
+// EffectiveConfigPathIn is EffectiveConfigPath for a process started with
+// XDG_CONFIG_HOME set to configHome ("" or a relative value counts as
+// unset, as xdgDir does) and HOME set to home, such as the update timer's
+// run: the XDG path when it exists, else the legacy one when that exists,
+// else the XDG path.
+func EffectiveConfigPathIn(name, configHome, home string) (string, error) {
+	base := filepath.Base(name)
+	dir := filepath.Join(home, ".config", AppDirName)
+	if v := strings.TrimSpace(configHome); v != "" && filepath.IsAbs(v) {
+		dir = filepath.Join(v, AppDirName)
+	}
+	xdgPath := filepath.Join(dir, base)
+	legacyPath := filepath.Join(home, ".agent-deck", base)
+	for _, p := range []string{xdgPath, legacyPath} {
+		if err := ensureSafeForTest(p); err != nil {
+			return "", err
+		}
+		ok, err := statExists(p)
+		if err != nil {
+			return "", err
+		}
+		if ok {
+			return p, nil
+		}
+	}
+	return xdgPath, nil
 }
 
 func EffectiveConfigPath(name string) (string, error) {
@@ -320,4 +339,15 @@ func CachePath(name string) (string, error) {
 		return "", err
 	}
 	return filepath.Join(cacheDir, cleanName), nil
+}
+
+// ProfileRuntimeDir returns "<data dir>/runtime/profiles/<profile>", the
+// per-profile directory for sockets and owner locks (the profile daemon's
+// socket lives here). It creates nothing. profile must be one path segment.
+func ProfileRuntimeDir(profile string) (string, error) {
+	name, err := cleanLocal(profile)
+	if err != nil || name != filepath.Base(name) {
+		return "", fmt.Errorf("invalid profile name: %q", profile)
+	}
+	return EffectiveDataPath(filepath.Join("runtime", "profiles", name), "runtime")
 }

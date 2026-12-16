@@ -1,12 +1,13 @@
 package session
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/asheshgoplani/agent-deck/internal/sandboxguard"
 )
 
 // LocateConversationConfigDir finds the Claude config dir that actually holds
@@ -46,18 +47,20 @@ func LocateConversationConfigDir(cfg *UserConfig, inst *Instance, extraCandidate
 		return "", "", 0
 	}
 	candidates := conversationConfigDirCandidates(cfg, extraCandidates...)
-	projDirName := ConvertToClaudeDirName(inst.ProjectPath)
+	projDirNames := conversationProjectDirNames(inst.ProjectPath)
 
 	if sid := inst.ClaudeSessionID; sid != "" {
 		bestSize := int64(-1)
 		bestDir := ""
 		for _, dir := range candidates {
-			info, err := os.Stat(filepath.Join(dir, "projects", projDirName, sid+".jsonl"))
-			if err != nil || !info.Mode().IsRegular() {
-				continue
-			}
-			if info.Size() > bestSize {
-				bestSize, bestDir = info.Size(), dir
+			for _, projDirName := range projDirNames {
+				info, err := os.Stat(filepath.Join(dir, "projects", projDirName, sid+".jsonl"))
+				if err != nil || !info.Mode().IsRegular() {
+					continue
+				}
+				if info.Size() > bestSize {
+					bestSize, bestDir = info.Size(), dir
+				}
 			}
 		}
 		if bestDir == "" {
@@ -71,19 +74,34 @@ func LocateConversationConfigDir(cfg *UserConfig, inst *Instance, extraCandidate
 	var bestSize int64
 	var bestMod time.Time
 	for _, dir := range candidates {
-		path, id := newestConversationFile(filepath.Join(dir, "projects", projDirName))
-		if path == "" {
-			continue
-		}
-		info, err := os.Stat(path)
-		if err != nil {
-			continue
-		}
-		if bestDir == "" || info.ModTime().After(bestMod) {
-			bestDir, bestID, bestSize, bestMod = dir, id, info.Size(), info.ModTime()
+		for _, projDirName := range projDirNames {
+			path, id := newestConversationFile(filepath.Join(dir, "projects", projDirName))
+			if path == "" {
+				continue
+			}
+			info, err := os.Stat(path)
+			if err != nil {
+				continue
+			}
+			if bestDir == "" || info.ModTime().After(bestMod) {
+				bestDir, bestID, bestSize, bestMod = dir, id, info.Size(), info.ModTime()
+			}
 		}
 	}
 	return bestDir, bestID, bestSize
+}
+
+func conversationProjectDirNames(projectPath string) []string {
+	seen := map[string]bool{}
+	var names []string
+	for _, path := range []string{resolveRealPath(projectPath), filepath.Clean(projectPath)} {
+		name := ConvertToClaudeDirName(path)
+		if path != "" && !seen[name] {
+			seen[name] = true
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 // conversationConfigDirCandidates returns the deduped list of config dirs to
@@ -120,43 +138,8 @@ func conversationConfigDirCandidates(cfg *UserConfig, extras ...string) []string
 		}
 		add(cfg.Claude.ConfigDir)
 	}
-	if home, err := os.UserHomeDir(); err == nil {
-		add(filepath.Join(home, ".claude"))
+	if dir, err := sandboxguard.HomeJoin("Claude config dir (~/.claude)", ".claude"); err == nil {
+		add(dir)
 	}
 	return out
-}
-
-// VerifyConversationInDir confirms cfgDir holds the instance's conversation
-// file (#1571 post-switch verification: never report a successful switch when
-// the target dir cannot actually resume the conversation). wantSize > 0
-// additionally requires the file size to be within 1% of wantSize, so a
-// poisoned stub at the resume path fails loudly instead of masquerading as
-// the migrated conversation.
-func VerifyConversationInDir(inst *Instance, cfgDir string, wantSize int64) error {
-	if inst == nil || inst.ClaudeSessionID == "" {
-		return fmt.Errorf("no claude session id to verify")
-	}
-	dir := ExpandPath(strings.TrimSpace(cfgDir))
-	if dir == "" {
-		return fmt.Errorf("empty config dir")
-	}
-	path := filepath.Join(dir, "projects", ConvertToClaudeDirName(inst.ProjectPath), inst.ClaudeSessionID+".jsonl")
-	info, err := os.Stat(path)
-	if err != nil {
-		return fmt.Errorf("conversation missing from target: %s: %w", path, err)
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("conversation path is not a regular file: %s", path)
-	}
-	if wantSize > 0 {
-		diff := info.Size() - wantSize
-		if diff < 0 {
-			diff = -diff
-		}
-		tolerance := wantSize / 100
-		if diff > tolerance {
-			return fmt.Errorf("conversation size mismatch in target: %s has %d bytes, expected ~%d", path, info.Size(), wantSize)
-		}
-	}
-	return nil
 }

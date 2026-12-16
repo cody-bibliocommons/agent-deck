@@ -4,6 +4,14 @@
 #   1. Absolute thresholds (`.lighthouserc.json` ci.assert.assertions) — coarse
 #      upper bound. Hard gates: total-byte-weight, resource-summary:script:size,
 #      cumulative-layout-shift. Soft warnings: FCP, LCP, TBT, Speed Index.
+#      Recalibration log (keep ~5% headroom over the measured main value):
+#        #1666  349580 -> 368000  main at ~350.6KB (terminal keymap, SSE status)
+#        v1.16.11  368000 -> 387000  main 362978 -> 368687 B (+1.6%): group
+#               selection + stats panel, pane registry, iOS viewport insets,
+#               SSE outage recovery; spread over 25 web commits, no single asset.
+#        v1.16.24  387000 -> 410000  main 384209 B, +~7.5 KB for the fleet board
+#               opt-in kanban + restored runtime tiles and annotation hints
+#               (#2447); headroom was 2.8 KB (0.7%), restore ~5%.
 #   2. Delta gate (`tests/lighthouse/compare-deltas.mjs`) — block any single PR
 #      that grows `total-byte-weight` or `script:size` by more than
 #      MAX_*_DELTA_PCT (default 5%) vs the base ref. This is the answer to the
@@ -51,23 +59,26 @@ jobs:
   lighthouse:
     name: Performance Budget
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
       MAX_BYTE_WEIGHT_DELTA_PCT: 5
       MAX_SCRIPT_SIZE_DELTA_PCT: 5
-      GOTOOLCHAIN: go1.25.13
+      GOTOOLCHAIN: go1.26.12
     steps:
       - name: Checkout PR head
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: pr
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Checkout base ref
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.base_ref }}
           path: base
           fetch-depth: 1
+          persist-credentials: false
 
       - name: Ensure ack label exists in repo
         env:
@@ -105,12 +116,12 @@ jobs:
           exit 1
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version: '1.25.13'
+          go-version: '1.26.12'
 
       - name: Set up Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '20'
 
@@ -172,9 +183,11 @@ jobs:
         if: steps.delta_gate.outcome == 'failure'
         env:
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          # The author login is user text: it reaches the shell only via env.
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
           if echo ",${PR_LABELS}," | grep -q ",${ACK_LABEL},"; then
-            echo "::notice title=Lighthouse delta override::Regression acknowledged via '${ACK_LABEL}' label by ${{ github.event.pull_request.user.login }} or a maintainer. Check is intentionally green."
+            echo "::notice title=Lighthouse delta override::Regression acknowledged via '${ACK_LABEL}' label by ${PR_AUTHOR} or a maintainer. Check is intentionally green."
             echo ""
             echo "Override active. The bundle delta exceeded MAX_*_DELTA_PCT but the maintainer"
             echo "applied the '${ACK_LABEL}' label to acknowledge this is intentional."
@@ -195,7 +208,7 @@ jobs:
 
       - name: Upload Lighthouse results
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: lighthouse-results-${{ github.run_id }}
           retention-days: 14

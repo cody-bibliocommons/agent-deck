@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -49,18 +50,6 @@ var inboxWriteMu sync.Mutex // serializes appends to a single inbox file
 // requirement). See SetFsyncHookForTest and internal/testutil.FsyncCounter.
 var fsyncFile = (*os.File).Sync
 
-// SetFsyncHookForTest swaps the durable-write fsync seam and returns a restore
-// func (defer it). The two perf gates added for the durable per-parent outbox
-// use it: the Tier 2 test wraps it with a counter to assert N messages drain in
-// a CONSTANT number of fsyncs, and the Tier 1 WARM walltime test no-ops it to
-// isolate in-process Go cost from disk. Production never calls it. Package tests
-// run serially (no t.Parallel on the perf tests), so the global swap is safe.
-func SetFsyncHookForTest(fn func(*os.File) error) func() {
-	prev := fsyncFile
-	fsyncFile = fn
-	return func() { fsyncFile = prev }
-}
-
 // maxInboxLineBytes caps a single JSONL line when scanning inbox / WAL /
 // dead-letter files. Audit B6: the old 1 MB cap silently truncated (and failed
 // the whole drain on) an oversized event — a DoneSummary that swallowed a large
@@ -77,7 +66,7 @@ const maxInboxLineBytes = 16 * 1024 * 1024
 // consumed ledger must be on disk before the WAL is dropped.
 func writeFileDurable(path string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	tmp := path + ".tmp"
@@ -185,7 +174,7 @@ func WriteInboxEventIfNew(parentSessionID string, event TransitionNotificationEv
 		return false, errors.New("inbox: empty parent session id")
 	}
 	path := InboxPathFor(parentSessionID)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return false, err
 	}
 	fileLock, err := AcquireConfigFileLock(path)
@@ -193,7 +182,14 @@ func WriteInboxEventIfNew(parentSessionID string, event TransitionNotificationEv
 		return false, fmt.Errorf("lock inbox append: %w", err)
 	}
 	defer fileLock.Release()
+	return writeInboxEventIfNewFlocked(parentSessionID, event)
+}
 
+// writeInboxEventIfNewFlocked is WriteInboxEventIfNew for a caller that
+// already holds the inbox flock (lock order step 1); it takes inboxWriteMu
+// itself.
+func writeInboxEventIfNewFlocked(parentSessionID string, event TransitionNotificationEvent) (bool, error) {
+	path := InboxPathFor(parentSessionID)
 	fp := EventFingerprint(event)
 
 	inboxWriteMu.Lock()
@@ -249,7 +245,7 @@ func atomicAppendInboxLineLocked(path string, line []byte) error {
 	}
 	data = append(data, line...)
 	data = append(data, '\n')
-	return writeFileDurable(path, data, 0o644)
+	return writeFileDurable(path, data, 0o600)
 }
 
 func maxInt() int { return int(^uint(0) >> 1) }
@@ -259,6 +255,67 @@ func checkedInboxAppendCapacity(existingLen, lineLen int) (int, error) {
 		return 0, fmt.Errorf("inbox append too large: existing=%d line=%d", existingLen, lineLen)
 	}
 	return existingLen + lineLen + 1, nil
+}
+
+// forEachInboxLine reads JSONL records without allowing one malformed or
+// oversized line to prevent later records from being processed. Oversized lines
+// are discarded through their terminating newline; the callback sees only
+// non-empty, bounded lines without the newline delimiter.
+func forEachInboxLine(f *os.File, fn func([]byte) error) error {
+	reader := bufio.NewReaderSize(f, 64*1024)
+	var line []byte
+
+	for {
+		fragment, err := reader.ReadSlice('\n')
+		if len(fragment) > 0 {
+			if len(line)+len(fragment) > maxInboxLineBytes {
+				line = nil
+				if fragment[len(fragment)-1] != '\n' {
+					for {
+						discard, discardErr := reader.ReadSlice('\n')
+						if len(discard) > 0 && discard[len(discard)-1] == '\n' {
+							break
+						}
+						if discardErr != nil {
+							if errors.Is(discardErr, io.EOF) {
+								return nil
+							}
+							// The remainder of an oversized line refills the
+							// reader once per buffer; that is not a failure.
+							if errors.Is(discardErr, bufio.ErrBufferFull) {
+								continue
+							}
+							return discardErr
+						}
+					}
+				}
+			} else {
+				line = append(line, fragment...)
+				if fragment[len(fragment)-1] == '\n' {
+					line = line[:len(line)-1]
+					if len(strings.TrimSpace(string(line))) > 0 {
+						if err := fn(line); err != nil {
+							return err
+						}
+					}
+					line = nil
+				}
+			}
+		}
+
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				if len(line) > 0 && len(strings.TrimSpace(string(line))) > 0 {
+					return fn(line)
+				}
+				return nil
+			}
+			if errors.Is(err, bufio.ErrBufferFull) {
+				continue
+			}
+			return err
+		}
+	}
 }
 
 // loadInboxFingerprintsLocked scans an existing inbox file and returns the
@@ -275,33 +332,23 @@ func loadInboxFingerprintsLocked(path string) map[string]struct{} {
 		return out
 	}
 	defer f.Close()
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), maxInboxLineBytes)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
+	if err := forEachInboxLine(f, func(line []byte) error {
 		var probe struct {
 			TransitionNotificationEvent
 			Fingerprint string `json:"fp"`
 		}
-		if err := json.Unmarshal([]byte(line), &probe); err != nil {
-			continue
+		if err := json.Unmarshal(line, &probe); err != nil {
+			return nil
 		}
 		fp := probe.Fingerprint
 		if fp == "" {
 			fp = EventFingerprint(probe.TransitionNotificationEvent)
 		}
 		out[fp] = struct{}{}
-	}
-	// Audit B6: a scanner error (e.g. an oversized line at the raised cap, or a
-	// read fault) must not silently yield an INCOMPLETE dedup set — that would
-	// let WriteInboxEvent re-append events the file already holds. On error we
-	// reset to the empty set: a fresh full scan failed, so treat dedup state as
-	// unknown rather than partially-known. The caller's write still proceeds;
-	// worst case is a duplicate the drain's turn_fingerprint dedup collapses.
-	if err := scanner.Err(); err != nil {
+		return nil
+	}); err != nil {
+		// A read failure leaves dedup state unknown; the caller may still append,
+		// and the durable consumer will collapse any resulting duplicate.
 		return map[string]struct{}{}
 	}
 	return out
@@ -339,40 +386,6 @@ func InboxTTL() time.Duration {
 	return d
 }
 
-// SweepInboxByTuple drops every entry in the parent's inbox file whose
-// (child_session_id, from_status, to_status) matches the given tuple.
-// Returns the count of dropped entries.
-//
-// Issue #962 variant: when a transition for (child, from, to) is later
-// delivered successfully, any earlier persisted entry for the same
-// tuple represents an event the operator no longer needs to see — the
-// state it described has already been signaled to the conductor by the
-// live send. Without this sweep, the inbox JSONL grows by one entry
-// every time the target is busy at first-attempt time.
-//
-// Idempotent and best-effort: missing files are not an error. The
-// rewrite is atomic via temp file + rename, mirroring
-// SweepInboxesForChildSession.
-func SweepInboxByTuple(parentSessionID, childSessionID, fromStatus, toStatus string) (int, error) {
-	if strings.TrimSpace(parentSessionID) == "" {
-		return 0, errors.New("inbox tuple sweep: empty parent session id")
-	}
-	if strings.TrimSpace(childSessionID) == "" {
-		return 0, errors.New("inbox tuple sweep: empty child session id")
-	}
-
-	path := InboxPathFor(parentSessionID)
-
-	inboxWriteMu.Lock()
-	defer inboxWriteMu.Unlock()
-
-	return rewriteInboxLocked(path, func(ev TransitionNotificationEvent) bool {
-		return ev.ChildSessionID == childSessionID &&
-			ev.FromStatus == fromStatus &&
-			ev.ToStatus == toStatus
-	})
-}
-
 // SweepInboxByTTL walks every inbox file and drops entries older than
 // maxAge (computed against TransitionNotificationEvent.Timestamp).
 // Returns the total entries dropped across all inbox files.
@@ -398,24 +411,18 @@ func SweepInboxByTTL(maxAge time.Duration) (int, error) {
 
 	cutoff := time.Now().Add(-maxAge)
 
-	inboxWriteMu.Lock()
-	defer inboxWriteMu.Unlock()
-
 	totalDropped := 0
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
 			continue
 		}
-		path := filepath.Join(dir, e.Name())
-		dropped, err := rewriteInboxLocked(path, func(ev TransitionNotificationEvent) bool {
-			// Drop entries whose timestamp is older than the cutoff.
-			// Entries with a zero timestamp (e.g. legacy or test data
-			// without a stable clock) are conservatively kept.
-			if ev.Timestamp.IsZero() {
-				return false
-			}
-			return ev.Timestamp.Before(cutoff)
-		})
+		// Messaging audit P3-1: _unowned has no consumer and no ack path, so
+		// a TTL expiry there is silent loss of the only copy. Leave it to the
+		// operator until `inbox dead-letter ack|replay` exists.
+		if e.Name() == sanitizeInboxName(UnownedInboxID)+".jsonl" {
+			continue
+		}
+		dropped, err := sweepOneInboxByTTL(filepath.Join(dir, e.Name()), cutoff)
 		if err != nil {
 			return totalDropped, err
 		}
@@ -424,13 +431,45 @@ func SweepInboxByTTL(maxAge time.Duration) (int, error) {
 	return totalDropped, nil
 }
 
+// sweepOneInboxByTTL rewrites one inbox file under its own flock (messaging
+// audit P1-3: the sweep is a rewrite like any producer's, and the daemon runs
+// it in a different process from the consumer).
+func sweepOneInboxByTTL(path string, cutoff time.Time) (int, error) {
+	return withInboxFileLocked(path, func() (int, error) {
+		return rewriteInboxLocked(path, func(ev TransitionNotificationEvent) bool {
+			// Drop entries whose timestamp is older than the cutoff.
+			// Entries with a zero timestamp (e.g. legacy or test data
+			// without a stable clock) are conservatively kept.
+			if ev.Timestamp.IsZero() {
+				return false
+			}
+			return ev.Timestamp.Before(cutoff)
+		})
+	})
+}
+
+// withInboxFileLocked runs rewrite with the inbox file's flock (bounded wait)
+// and inboxWriteMu held, lock order 1 then 3, for sweeps that walk the inbox
+// directory by file rather than by parent id.
+func withInboxFileLocked(path string, rewrite func() (int, error)) (int, error) {
+	fileLock, err := AcquireConfigFileLockTimeout(path, inboxLockWait)
+	if err != nil {
+		return 0, fmt.Errorf("lock inbox %s: %w", filepath.Base(path), err)
+	}
+	defer fileLock.Release()
+	inboxWriteMu.Lock()
+	defer inboxWriteMu.Unlock()
+	return rewrite()
+}
+
 // rewriteInboxLocked streams one inbox file and writes out every line
 // whose decoded event does NOT match shouldDrop. Returns the count of
 // dropped lines. Caller holds inboxWriteMu.
 //
-// Mirrors the rm_sweep.go strategy: temp file + atomic rename, with
-// unparseable lines preserved verbatim to avoid silent data loss during
-// cleanup.
+// Mirrors the rm_sweep.go strategy: temp file + atomic rename, with bounded
+// unparseable lines preserved verbatim to avoid silent data loss during cleanup.
+// Oversized lines are discarded by forEachInboxLine because they cannot be
+// retained safely within the inbox line-size contract.
 func rewriteInboxLocked(path string, shouldDrop func(TransitionNotificationEvent) bool) (int, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -443,25 +482,19 @@ func rewriteInboxLocked(path string, shouldDrop func(TransitionNotificationEvent
 
 	var kept [][]byte
 	var dropped int
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), maxInboxLineBytes)
-	for scanner.Scan() {
-		raw := scanner.Bytes()
-		if len(strings.TrimSpace(string(raw))) == 0 {
-			continue
-		}
+	if err := forEachInboxLine(f, func(raw []byte) error {
 		var ev TransitionNotificationEvent
 		if err := json.Unmarshal(raw, &ev); err != nil {
 			kept = append(kept, append([]byte(nil), raw...))
-			continue
+			return nil
 		}
 		if shouldDrop(ev) {
 			dropped++
-			continue
+			return nil
 		}
 		kept = append(kept, append([]byte(nil), raw...))
-	}
-	if err := scanner.Err(); err != nil {
+		return nil
+	}); err != nil {
 		return dropped, err
 	}
 	_ = f.Close()
@@ -479,7 +512,7 @@ func rewriteInboxLocked(path string, shouldDrop func(TransitionNotificationEvent
 	}
 
 	tmp := path + ".sweep.tmp"
-	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return dropped, err
 	}
@@ -521,8 +554,8 @@ func rewriteInboxLocked(path string, shouldDrop func(TransitionNotificationEvent
 //
 // This is the LEGACY raw at-most-once path (exposed as `agent-deck inbox <id>`
 // for ad-hoc inspection). The read+remove pair IS atomic against concurrent
-// WriteInboxEvent/CommitToInbox — inboxWriteMu is held across Open→Remove, so a
-// producer cannot interleave a write between them. What it does NOT provide is
+// WriteInboxEvent/CommitToInbox — the inbox flock and inboxWriteMu are held
+// across Open→Remove, so a producer cannot interleave a write between them. What it does NOT provide is
 // crash durability: a process death after the file is removed but before the
 // caller acts loses the records. For the guaranteed at-least-once-with-dedup
 // contract use DrainInboxForParent / DrainForStopHook (inbox_consumer.go), which
@@ -533,6 +566,11 @@ func ReadAndTruncateInbox(parentSessionID string) ([]TransitionNotificationEvent
 	}
 	path := InboxPathFor(parentSessionID)
 
+	fileLock, err := acquireInboxLock(parentSessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer fileLock.Release()
 	inboxWriteMu.Lock()
 	defer inboxWriteMu.Unlock()
 
@@ -546,20 +584,14 @@ func ReadAndTruncateInbox(parentSessionID string) ([]TransitionNotificationEvent
 	defer f.Close()
 
 	var out []TransitionNotificationEvent
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), maxInboxLineBytes)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
+	if err := forEachInboxLine(f, func(line []byte) error {
 		var ev TransitionNotificationEvent
-		if err := json.Unmarshal([]byte(line), &ev); err != nil {
-			continue // skip corrupt lines rather than failing the whole drain
+		if err := json.Unmarshal(line, &ev); err != nil {
+			return nil // skip corrupt lines rather than failing the whole drain
 		}
 		out = append(out, ev)
-	}
-	if err := scanner.Err(); err != nil {
+		return nil
+	}); err != nil {
 		return out, err
 	}
 

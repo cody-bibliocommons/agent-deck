@@ -26,12 +26,6 @@ func WarnIfVulnerableTmux() {
 	checkAndWarnTmuxVersion(defaultTmuxVersionProbe, os.Stderr, runtime.GOOS, os.Getenv("AGENTDECK_SUPPRESS_TMUX_WARNING"))
 }
 
-// ResetVersionWarningOnceForTest clears the sync.Once so tests can exercise
-// the repeat-call path. Not for production use.
-func ResetVersionWarningOnceForTest() {
-	versionWarningOnce = sync.Once{}
-}
-
 func checkAndWarnTmuxVersion(probe VersionProbe, w io.Writer, goos, suppress string) {
 	versionWarningOnce.Do(func() {
 		doCheckAndWarnTmuxVersion(probe, w, goos, suppress)
@@ -61,7 +55,8 @@ func doCheckAndWarnTmuxVersion(probe VersionProbe, w io.Writer, goos, suppress s
 }
 
 func defaultTmuxVersionProbe() (string, error) {
-	out, err := exec.Command("tmux", "-V").CombinedOutput()
+	// #nosec G204 -- "tmux" or an absolute PATH entry, fixed argv
+	out, err := commandCombinedOutput(exec.Command(defaultBinary(), "-V"))
 	if err != nil {
 		return "", err
 	}

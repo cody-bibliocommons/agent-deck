@@ -112,19 +112,6 @@ func ClearAllCodexMCPInfoCache() {
 	clear(codexMcpCacheTimes)
 }
 
-// PruneCodexMCPCache removes stale Codex MCP cache entries.
-func PruneCodexMCPCache(maxAge time.Duration) {
-	codexMcpInfoCacheMu.Lock()
-	defer codexMcpInfoCacheMu.Unlock()
-	now := time.Now()
-	for path, t := range codexMcpCacheTimes {
-		if now.Sub(t) > maxAge {
-			delete(codexMcpInfoCache, path)
-			delete(codexMcpCacheTimes, path)
-		}
-	}
-}
-
 func buildCodexMCPServers(enabledNames []string) map[string]codexMCPServer {
 	availableMCPs := GetAvailableMCPs()
 	pool := GetGlobalPool()
@@ -149,7 +136,7 @@ func buildCodexMCPServers(enabledNames []string) map[string]codexMCPServer {
 			continue
 		}
 
-		if socketCfg, used := tryPoolSocket(pool, name, "codex"); used {
+		if socketCfg, used := tryPoolSocket(pool, name, def, "codex"); used {
 			servers[name] = codexMCPServer{
 				Command: socketCfg.Command,
 				Args:    socketCfg.Args,
@@ -267,6 +254,11 @@ func WriteCodexMCPConfig(codexHome string, enabledNames []string) error {
 		return fmt.Errorf("create Codex config dir: %w", err)
 	}
 
+	lock, err := acquireCodexConfigLock(configFile)
+	if err != nil {
+		return fmt.Errorf("locking Codex MCP config: %w", err)
+	}
+	defer lock.Release()
 	var existingData []byte
 	var existingConfig codexMCPConfig
 	if _, err := os.Stat(configFile); err == nil {
@@ -289,7 +281,7 @@ func WriteCodexMCPConfig(codexHome string, enabledNames []string) error {
 	if err != nil {
 		return fmt.Errorf("marshal Codex config: %w", err)
 	}
-	if err := atomicfile.WriteFile(configFile, data, 0o600); err != nil {
+	if err := atomicfile.WritePrivate(configFile, data); err != nil {
 		return fmt.Errorf("save Codex config: %w", err)
 	}
 

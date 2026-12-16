@@ -2,6 +2,7 @@ package session
 
 import (
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/tmux"
@@ -9,9 +10,9 @@ import (
 
 // RevivalClass categorizes an Instance's recoverability at scan time.
 //
-//   - ClassAlive    — tmux session exists AND our control pipe is alive.
-//     The session is healthy; no action needed.
-//   - ClassErrored  — tmux session exists but the control pipe is dead (or
+//   - ClassAlive    — tmux session exists AND our control pipe is alive or
+//     not wanted. The session is healthy; no action needed.
+//   - ClassErrored  — tmux session exists but a wanted control pipe is dead (or
 //     Status == StatusError). Likely cause: SSH logout killed our inherited
 //     pipe but the tmux server survived under its own user scope. Revivable.
 //   - ClassDead     — tmux session does not exist. Server gone (OOM, reboot,
@@ -67,8 +68,10 @@ type Reviver struct {
 	// targets the right tmux server. Sessions created under an isolated
 	// socket (Instance.TmuxSocketName != "") would otherwise appear "dead"
 	// on the default server and the reviver would wrongly mark them gone.
-	TmuxExists   func(name, socketName string) bool
-	PipeAlive    func(name string) bool
+	TmuxExists func(name, socketName string) bool
+	PipeAlive  func(name string) bool
+	// A missing pipe the PipeManager never wanted is not a dead session; nil wants every pipe.
+	PipeWanted   func(name string) bool
 	ReviveAction func(*Instance) error
 	Stagger      time.Duration
 	Log          *slog.Logger
@@ -80,15 +83,38 @@ type Reviver struct {
 	// because its agent cannot authenticate (see auth_hold.go). nil disables the
 	// check — legacy behavior for unit tests that construct Reviver{} directly.
 	AuthHeld func(*Instance) (bool, string)
+	// ConfirmAfter makes a pipe-dead verdict a two-sample one: an instance
+	// whose tmux server is up and whose stored status is not error, but whose
+	// pipe read dead, is read again after this delay and acted on only if the
+	// pipe is still dead. One wait per sweep, not per instance. Zero disables
+	// (legacy single-sample behaviour, relied on by unit tests).
+	//
+	// The reading it guards against is a real one but not evidence of a dead
+	// session: the TUI attaches its control pipes shortly after boot, so a
+	// sweep that samples during a start or an in-place restart sees every
+	// pipe dead and "respawns" live sessions (the v1.16.11 rollout respawned
+	// the maintainer's live session twice right after tui_restarted).
+	ConfirmAfter time.Duration
+	// sleep is time.Sleep unless a test replaces it.
+	sleep func(time.Duration)
+	// The sweep's tmux listing predates the confirm wait, so the recheck drops it; unlocked, since one goroutine runs a Reviver.
+	forgetTmuxListing func()
 }
+
+// DefaultReviveConfirmAfter is NewReviver's ConfirmAfter: long enough for
+// the TUI's pipe reconciler (500ms interval) to have attached the pipes it
+// wants after a boot, short enough not to matter for a real revive.
+const DefaultReviveConfirmAfter = 3 * time.Second
 
 // NewReviver returns a Reviver wired to real tmux + PipeManager primitives.
 // Defaults: 500ms stagger between revives to avoid thundering herd on Claude
 // cold-start rate limits when many sessions are errored simultaneously.
 func NewReviver() *Reviver {
+	tmuxExists := sweepTmuxExists()
 	return &Reviver{
-		TmuxExists:   defaultTmuxExists,
+		TmuxExists:   func(name, socketName string) bool { return tmuxExists(name, socketName) },
 		PipeAlive:    defaultPipeAlive,
+		PipeWanted:   defaultPipeWanted,
 		ReviveAction: defaultReviveAction,
 		Stagger:      500 * time.Millisecond,
 		Log:          sessionLog,
@@ -97,8 +123,11 @@ func NewReviver() *Reviver {
 		// accumulate. The breaker must outlive the Reviver to detect a
 		// storm across sweeps. CLI one-shots run in a short-lived process,
 		// so their global breaker starts empty and always probes.
-		Breaker:  globalReviveBreaker,
-		AuthHeld: defaultBootAuthHeld,
+		Breaker:      globalReviveBreaker,
+		AuthHeld:     defaultBootAuthHeld,
+		ConfirmAfter: DefaultReviveConfirmAfter,
+
+		forgetTmuxListing: func() { tmuxExists = sweepTmuxExists() },
 	}
 }
 
@@ -117,26 +146,33 @@ func NewReviver() *Reviver {
 // data-loss-critical half (revive never clobbering concurrently-added rows)
 // is fixed via Storage.PersistRevivedInstances.
 func (r *Reviver) Classify(inst *Instance) RevivalClass {
+	class, _ := r.classify(inst)
+	return class
+}
+
+func (r *Reviver) classify(inst *Instance) (class RevivalClass, pipeAlive bool) {
 	name := instanceTmuxName(inst)
 	tmuxAlive := r.TmuxExists(name, inst.TmuxSocketName)
 	// Read the pipe whenever the server is up, even when the stored status alone
 	// already settles the verdict: the READING is the evidence #1705 asked for, and
 	// a log line that omits it cannot answer "was the session actually dead?" after
 	// the fact. IsConnected is an in-memory map lookup, so this costs nothing.
-	pipeAlive := false
+	pipeWanted := true
 	if tmuxAlive && r.PipeAlive != nil {
 		pipeAlive = r.PipeAlive(name)
+		pipeWanted = r.wantsPipe(name)
 	}
 
-	class := ClassAlive
+	status := inst.GetStatusThreadSafe()
+	class = ClassAlive
 	switch {
 	case !tmuxAlive:
 		class = ClassDead
-	case inst.Status == StatusError || !pipeAlive:
+	case status == StatusError || (!pipeAlive && pipeWanted):
 		class = ClassErrored
 	}
-	r.logClassify(inst, name, tmuxAlive, pipeAlive, class)
-	return class
+	r.logClassify(inst, name, status, tmuxAlive, pipeAlive, pipeWanted, class)
+	return class, pipeAlive
 }
 
 // logClassify records the readings behind a classification, not just its outcome.
@@ -148,7 +184,7 @@ func (r *Reviver) Classify(inst *Instance) RevivalClass {
 // control-pipe reading, the stored status it was judged against, and when. Alive
 // verdicts stay at debug level; they are the overwhelming majority and carry no
 // diagnostic value.
-func (r *Reviver) logClassify(inst *Instance, name string, tmuxAlive, pipeAlive bool, class RevivalClass) {
+func (r *Reviver) logClassify(inst *Instance, name string, status Status, tmuxAlive, pipeAlive, pipeWanted bool, class RevivalClass) {
 	if r.Log == nil {
 		return
 	}
@@ -158,7 +194,8 @@ func (r *Reviver) logClassify(inst *Instance, name string, tmuxAlive, pipeAlive 
 		slog.String("tmux_session", name),
 		slog.Bool("tmux_alive", tmuxAlive),
 		slog.Bool("pipe_alive", pipeAlive),
-		slog.String("stored_status", string(inst.Status)),
+		slog.Bool("pipe_wanted", pipeWanted),
+		slog.String("stored_status", string(status)),
 		slog.String("class", class.String()),
 		slog.Time("sampled_at", time.Now()),
 	}
@@ -189,28 +226,85 @@ func (r *Reviver) ReviveAll(instances []*Instance) []ReviveOutcome {
 	if r.Breaker != nil {
 		r.Breaker.Prune()
 	}
-	outcomes := make([]ReviveOutcome, 0, len(instances))
-	firstRevive := true
+	live := make([]*Instance, 0, len(instances))
 	for _, inst := range instances {
-		if inst == nil {
-			continue
+		if inst != nil {
+			live = append(live, inst)
 		}
-		outcomes = append(outcomes, r.reviveOneInternal(inst, &firstRevive))
+	}
+	classes := make([]RevivalClass, len(live))
+	for i, inst := range live {
+		classes[i] = r.Classify(inst)
+	}
+	r.confirmPipeDead(live, classes)
+	outcomes := make([]ReviveOutcome, 0, len(live))
+	firstRevive := true
+	for i, inst := range live {
+		outcomes = append(outcomes, r.reviveOneInternal(inst, classes[i], &firstRevive))
 	}
 	return outcomes
 }
 
-// ReviveOne runs a single-instance revive cycle. Used by the CLI --name flag.
-func (r *Reviver) ReviveOne(inst *Instance) ReviveOutcome {
-	first := true
-	return r.reviveOneInternal(inst, &first)
+func (r *Reviver) wantsPipe(name string) bool {
+	return r.PipeWanted == nil || r.PipeWanted(name)
 }
 
-// reviveOneInternal does the actual classify + action + stagger dance.
-// firstRevive is a pointer so the caller can reset it across a batch: the
-// first actual revive runs immediately; subsequent ones sleep Stagger first.
-func (r *Reviver) reviveOneInternal(inst *Instance, firstRevive *bool) ReviveOutcome {
-	class := r.Classify(inst)
+// pipeDeadOnly reports whether class rests on the pipe reading alone: the
+// server is up and the stored status did not already decide the verdict.
+func pipeDeadOnly(inst *Instance, class RevivalClass) bool {
+	return class == ClassErrored && inst.GetStatusThreadSafe() != StatusError
+}
+
+// confirmPipeDead classifies every pipe-dead-only instance again, ConfirmAfter
+// later, so each verdict rests on tmux, pipe and status readings taken after the
+// wait: a pipe that came up or is no longer wanted turns the row alive, a tmux
+// session that exited turns it dead. A single wait covers the whole batch.
+func (r *Reviver) confirmPipeDead(instances []*Instance, classes []RevivalClass) {
+	if r.ConfirmAfter <= 0 || r.PipeAlive == nil {
+		return
+	}
+	var pending []int
+	for i, inst := range instances {
+		if pipeDeadOnly(inst, classes[i]) {
+			pending = append(pending, i)
+		}
+	}
+	if len(pending) == 0 {
+		return
+	}
+	sleep := r.sleep
+	if sleep == nil {
+		sleep = time.Sleep
+	}
+	sleep(r.ConfirmAfter)
+	if r.forgetTmuxListing != nil {
+		r.forgetTmuxListing()
+	}
+	for _, i := range pending {
+		inst := instances[i]
+		class, pipeAlive := r.classify(inst)
+		classes[i] = class
+		if class != ClassAlive {
+			continue
+		}
+		event := "reviver_pipe_dead_transient"
+		if !pipeAlive {
+			event = "reviver_pipe_unwanted"
+		}
+		if r.Log != nil {
+			r.Log.Info(event,
+				slog.String("title", inst.Title),
+				slog.String("instance_id", inst.ID),
+				slog.Duration("confirm_after", r.ConfirmAfter))
+		}
+	}
+}
+
+// reviveOneInternal does the breaker + action + stagger dance for an
+// already classified instance. firstRevive is a pointer so the caller can
+// reset it across a batch: the first actual revive runs immediately;
+// subsequent ones sleep Stagger first.
+func (r *Reviver) reviveOneInternal(inst *Instance, class RevivalClass, firstRevive *bool) ReviveOutcome {
 	out := ReviveOutcome{
 		InstanceID: inst.ID,
 		Title:      inst.Title,
@@ -293,7 +387,7 @@ func (r *Reviver) reviveOneInternal(inst *Instance, firstRevive *bool) ReviveOut
 // without NewInstance).
 func instanceTmuxName(inst *Instance) string {
 	if ts := inst.GetTmuxSession(); ts != nil {
-		return ts.Name
+		return ts.TmuxName()
 	}
 	return inst.Title
 }
@@ -305,6 +399,32 @@ func defaultTmuxExists(name, socketName string) bool {
 	return tmux.HasSessionOnSocket(socketName, name)
 }
 
+// sweepTmuxExists answers TmuxExists from one list-sessions per socket for the
+// life of a Reviver (one sweep). Probing has-session per instance forked ~500
+// tmux clients every 60s sweep at 492 sessions. A listing that fails is
+// indeterminate, so that socket falls back to the per-session probe.
+func sweepTmuxExists() func(name, socketName string) bool {
+	var mu sync.Mutex
+	listed := map[string]map[string]struct{}{}
+	return func(name, socketName string) bool {
+		mu.Lock()
+		names, ok := listed[socketName]
+		if !ok {
+			var err error
+			if names, err = tmux.ListSessionNamesOnSocket(socketName); err != nil {
+				names = nil
+			}
+			listed[socketName] = names
+		}
+		mu.Unlock()
+		if names == nil {
+			return defaultTmuxExists(name, socketName)
+		}
+		_, exists := names[name]
+		return exists
+	}
+}
+
 // defaultPipeAlive consults the global PipeManager. Returns false if the
 // manager is uninitialized (control pipes disabled) or the pipe is not
 // alive.
@@ -314,6 +434,15 @@ func defaultPipeAlive(name string) bool {
 		return false
 	}
 	return pm.IsConnected(name)
+}
+
+// Without a manager (CLI one-shot) every pipe counts as wanted.
+func defaultPipeWanted(name string) bool {
+	pm := tmux.GetPipeManager()
+	if pm == nil {
+		return true
+	}
+	return pm.Wants(name)
 }
 
 // defaultReviveAction re-establishes the control pipe for an errored instance.
@@ -332,8 +461,10 @@ func defaultReviveAction(inst *Instance) error {
 	}
 	// Status heal runs in both TUI and CLI modes — Classify already verified
 	// tmux is alive, so a StatusError reading is stale.
+	inst.mu.Lock()
 	if inst.Status == StatusError {
 		inst.Status = StatusRunning
 	}
+	inst.mu.Unlock()
 	return nil
 }

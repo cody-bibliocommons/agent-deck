@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/asheshgoplani/agent-deck/internal/ctxinspect/ctxtext"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -25,86 +26,37 @@ func TestSessionAnalytics_TotalTokens(t *testing.T) {
 	assert.Equal(t, 1800, analytics.TotalTokens())
 }
 
-func TestSessionAnalytics_ContextPercent(t *testing.T) {
-	analytics := &SessionAnalytics{
-		InputTokens:          1000,
-		OutputTokens:         500,
-		CacheReadTokens:      200,
-		CacheWriteTokens:     100,
-		CurrentContextTokens: 1800, // Last turn's context size
-	}
-
-	// CurrentContextTokens 1800 / 200000 limit * 100 = 0.9%
-	assert.InDelta(t, 0.9, analytics.ContextPercent(200000), 0.01)
-}
-
-func TestSessionAnalytics_ContextPercent_DefaultLimit(t *testing.T) {
-	analytics := &SessionAnalytics{
-		InputTokens:          20000,
-		OutputTokens:         0,
-		CurrentContextTokens: 20000, // Last turn's context size
-	}
-
-	// CurrentContextTokens 20000 / 200000 default limit * 100 = 10%
-	assert.InDelta(t, 10.0, analytics.ContextPercent(0), 0.01)
-}
-
-func TestSessionAnalytics_ContextPercent_OpusModel(t *testing.T) {
+func TestSessionAnalytics_ContextUsage_OpusModel(t *testing.T) {
+	t.Setenv(ctxtext.WindowEnvVar, "")
 	analytics := &SessionAnalytics{
 		CurrentContextTokens: 500000,
+		PeakContextTokens:    500000,
 		Model:                "claude-opus-4-6",
 	}
 
 	// 500000 / 1000000 (opus context window) * 100 = 50%
-	assert.InDelta(t, 50.0, analytics.ContextPercent(0), 0.01)
+	assert.InDelta(t, 50.0, analytics.ContextUsage().Percent, 0.01)
 }
 
-func TestSessionAnalytics_ContextPercent_Fable5Model(t *testing.T) {
+func TestSessionAnalytics_ContextUsage_Fable5Model(t *testing.T) {
 	// Regression for the 100%-clamped context bar: a real Fable 5 session at
 	// ~494k context tokens is at ~49% of its 1M window, not 247% of 200k.
+	t.Setenv(ctxtext.WindowEnvVar, "")
 	analytics := &SessionAnalytics{
 		CurrentContextTokens: 494561,
+		PeakContextTokens:    494561,
 		Model:                "claude-fable-5",
 	}
 
 	// 494561 / 1000000 (fable-5 context window) * 100 = 49.46%
-	assert.InDelta(t, 49.46, analytics.ContextPercent(0), 0.01)
-}
-
-func TestContextWindowForModel(t *testing.T) {
-	// Claude 5 family: 1M
-	assert.Equal(t, 1_000_000, contextWindowForModel("claude-fable-5"))
-	assert.Equal(t, 1_000_000, contextWindowForModel("claude-mythos-5"))
-	assert.Equal(t, 1_000_000, contextWindowForModel("claude-opus-5"))
-	assert.Equal(t, 1_000_000, contextWindowForModel("claude-sonnet-5"))
-	// 4.8 models: 1M (must match before 4.x fallback)
-	assert.Equal(t, 1_000_000, contextWindowForModel("claude-opus-4-8"))
-	assert.Equal(t, 1_000_000, contextWindowForModel("claude-opus-4-8-20260801"))
-	// 4.7 models: 1M (must match before 4.x fallback)
-	assert.Equal(t, 1000000, contextWindowForModel("claude-opus-4-7"))
-	assert.Equal(t, 1000000, contextWindowForModel("claude-opus-4-7-20260101"))
-	// 4.6 models: 1M
-	assert.Equal(t, 1000000, contextWindowForModel("claude-opus-4-6"))
-	assert.Equal(t, 1000000, contextWindowForModel("claude-sonnet-4-6"))
-	// 4.x non-4.6/4.7 models: 200k
-	assert.Equal(t, 200000, contextWindowForModel("claude-opus-4-20250514"))
-	assert.Equal(t, 200000, contextWindowForModel("claude-sonnet-4-20250514"))
-	assert.Equal(t, 200000, contextWindowForModel("claude-haiku-4-5"))
-	// 3.x models: 200k
-	assert.Equal(t, 200000, contextWindowForModel("claude-3-5-sonnet"))
-	// MiniMax models
-	assert.Equal(t, 1000000, contextWindowForModel("MiniMax-M3"))
-	assert.Equal(t, 204800, contextWindowForModel("MiniMax-M2.7"))
-	// Unknown/empty: 200k fallback
-	assert.Equal(t, 200000, contextWindowForModel("unknown-model"))
-	assert.Equal(t, 200000, contextWindowForModel(""))
+	assert.InDelta(t, 49.46, analytics.ContextUsage().Percent, 0.01)
 }
 
 func TestSessionAnalytics_ZeroTokens(t *testing.T) {
 	analytics := &SessionAnalytics{}
 
 	assert.Equal(t, 0, analytics.TotalTokens())
-	assert.InDelta(t, 0.0, analytics.ContextPercent(200000), 0.01)
+	assert.InDelta(t, 0.0, analytics.ContextUsage().Percent, 0.01)
 }
 
 func TestToolCall(t *testing.T) {
@@ -264,6 +216,11 @@ this is not valid json
 	assert.Equal(t, 300, analytics.InputTokens)
 	assert.Equal(t, 150, analytics.OutputTokens)
 	assert.Equal(t, 2, analytics.TotalTurns)
+
+	// Skipped lines are recorded, not silently dropped: a bad line can be the
+	// most recent usage record, so callers must be able to say "totals may be stale".
+	assert.Equal(t, 2, analytics.ParseGaps)
+	assert.True(t, analytics.HasParseGaps())
 }
 
 func TestParseJSONL_EmptyFile(t *testing.T) {
@@ -414,154 +371,3 @@ func TestCostCalculation_Sonnet35(t *testing.T) {
 // ============================================================================
 // Billing Block Tests
 // ============================================================================
-
-func TestCalculateBillingBlocks_Basic(t *testing.T) {
-	// Create entries spanning 7 hours (should be 2 blocks with 5-hour windows)
-	now := time.Now()
-	entries := []time.Time{
-		now.Add(-6 * time.Hour), // Block 1 start
-		now.Add(-4 * time.Hour), // Block 1 (within 5h of first)
-		now.Add(-2 * time.Hour), // Block 2 start (6h - 2h = 4h gap, but -2h is >5h from -6h)
-		now,                     // Block 2 (current)
-	}
-
-	blocks := CalculateBillingBlocks(entries, 5*time.Hour)
-
-	assert.Equal(t, 2, len(blocks))
-	assert.True(t, blocks[1].IsActive) // Current block is active
-}
-
-func TestCalculateBillingBlocks_EmptyInput(t *testing.T) {
-	blocks := CalculateBillingBlocks([]time.Time{}, 5*time.Hour)
-
-	assert.Nil(t, blocks)
-	assert.Equal(t, 0, len(blocks))
-}
-
-func TestCalculateBillingBlocks_SingleEntry(t *testing.T) {
-	now := time.Now()
-	entries := []time.Time{now}
-
-	blocks := CalculateBillingBlocks(entries, 5*time.Hour)
-
-	assert.Equal(t, 1, len(blocks))
-	assert.Equal(t, now, blocks[0].StartTime)
-	assert.Equal(t, now, blocks[0].EndTime)
-	assert.True(t, blocks[0].IsActive)
-}
-
-func TestCalculateBillingBlocks_AllInOneBlock(t *testing.T) {
-	now := time.Now()
-	entries := []time.Time{
-		now.Add(-4 * time.Hour),
-		now.Add(-3 * time.Hour),
-		now.Add(-2 * time.Hour),
-		now.Add(-1 * time.Hour),
-		now,
-	}
-
-	blocks := CalculateBillingBlocks(entries, 5*time.Hour)
-
-	assert.Equal(t, 1, len(blocks))
-	assert.True(t, blocks[0].IsActive)
-}
-
-func TestCalculateBillingBlocks_UnsortedInput(t *testing.T) {
-	now := time.Now()
-	// Input is NOT sorted - function should handle this
-	entries := []time.Time{
-		now.Add(-2 * time.Hour),
-		now.Add(-6 * time.Hour),
-		now,
-		now.Add(-4 * time.Hour),
-	}
-
-	blocks := CalculateBillingBlocks(entries, 5*time.Hour)
-
-	// After sorting: -6h, -4h, -2h, now
-	// Block 1: -6h to -4h (within 5h window)
-	// Block 2: -2h to now (gap from -4h to -2h is 2h, but -2h is 4h from -6h, still within 5h)
-	// Actually: -6h, -4h are within 5h of -6h
-	//           -2h is 4h from -6h, still within 5h
-	//           now is 6h from -6h, so new block
-	// So should be 2 blocks
-	assert.Equal(t, 2, len(blocks))
-}
-
-func TestCalculateBillingBlocks_OldSession(t *testing.T) {
-	// Session from yesterday - no active block
-	yesterday := time.Now().Add(-24 * time.Hour)
-	entries := []time.Time{
-		yesterday.Add(-2 * time.Hour),
-		yesterday.Add(-1 * time.Hour),
-		yesterday,
-	}
-
-	blocks := CalculateBillingBlocks(entries, 5*time.Hour)
-
-	assert.Equal(t, 1, len(blocks))
-	assert.False(t, blocks[0].IsActive) // Old session, not active
-}
-
-func TestCalculateBillingBlocks_MultipleBlocks(t *testing.T) {
-	now := time.Now()
-	entries := []time.Time{
-		now.Add(-15 * time.Hour), // Block 1
-		now.Add(-14 * time.Hour), // Block 1
-		now.Add(-8 * time.Hour),  // Block 2 (gap > 5h from block 1)
-		now.Add(-7 * time.Hour),  // Block 2
-		now.Add(-1 * time.Hour),  // Block 3 (gap > 5h from block 2)
-		now,                      // Block 3
-	}
-
-	blocks := CalculateBillingBlocks(entries, 5*time.Hour)
-
-	assert.Equal(t, 3, len(blocks))
-	assert.False(t, blocks[0].IsActive)
-	assert.False(t, blocks[1].IsActive)
-	assert.True(t, blocks[2].IsActive)
-}
-
-func TestCalculateBillingBlocks_ExactlyAtWindowBoundary(t *testing.T) {
-	now := time.Now()
-	entries := []time.Time{
-		now.Add(-5 * time.Hour), // Exactly 5h from start
-		now,                     // Should start new block
-	}
-
-	blocks := CalculateBillingBlocks(entries, 5*time.Hour)
-
-	// Entry at exactly 5h should start a new block (>= windowSize)
-	assert.Equal(t, 2, len(blocks))
-}
-
-func TestCalculateBillingBlocks_JustUnderWindowBoundary(t *testing.T) {
-	now := time.Now()
-	entries := []time.Time{
-		now.Add(-4*time.Hour - 59*time.Minute), // Just under 5h
-		now,                                    // Should be in same block
-	}
-
-	blocks := CalculateBillingBlocks(entries, 5*time.Hour)
-
-	// Entry just under 5h should be in same block
-	assert.Equal(t, 1, len(blocks))
-	assert.True(t, blocks[0].IsActive)
-}
-
-func TestCalculateBillingBlocks_CustomWindowSize(t *testing.T) {
-	now := time.Now()
-	entries := []time.Time{
-		now.Add(-3 * time.Hour),
-		now.Add(-1 * time.Hour),
-		now,
-	}
-
-	// Use 2-hour window instead of 5-hour
-	blocks := CalculateBillingBlocks(entries, 2*time.Hour)
-
-	// -3h starts block 1
-	// -1h is 2h from -3h, so starts block 2
-	// now is 1h from -1h, so same block 2
-	assert.Equal(t, 2, len(blocks))
-}

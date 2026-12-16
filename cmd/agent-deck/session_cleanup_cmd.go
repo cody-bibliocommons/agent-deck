@@ -198,13 +198,13 @@ func humanizeAge(d time.Duration) string {
 // explicit interactive "yes". Archived and pinned sessions are excluded unless
 // --include-archived / --force. Registry-only unless --prune-worktree.
 func handleSessionCleanup(profile string, args []string) {
-	fs := flag.NewFlagSet("session cleanup", flag.ExitOnError)
+	fs := flag.NewFlagSet("session cleanup", flag.ContinueOnError)
 	days := fs.Int("days", cleanupDefaultDays, "Minimum days without activity before a dead session is a purge candidate")
 	yes := fs.Bool("yes", false, "Actually delete (skip the confirmation prompt)")
 	yesShort := fs.Bool("y", false, "Actually delete (short for --yes)")
 	dryRun := fs.Bool("dry-run", false, "Preview only; never delete even with --yes")
 	includeArchived := fs.Bool("include-archived", false, "Also consider archived sessions (excluded by default)")
-	force := fs.Bool("force", false, "Also include pinned sessions (pinned are retained by default)")
+	force := fs.Bool("force", false, "Also include pinned sessions (pinned are retained by default); with --prune-worktree, also remove a worktree when other profiles that cannot be read might use it (reported as profiles_unchecked in --json)")
 	pruneWorktree := fs.Bool("prune-worktree", false, "Also delete each session's git worktree directory (DESTRUCTIVE: discards uncommitted work)")
 	jsonOutput := fs.Bool("json", false, "Output as JSON")
 	quiet := fs.Bool("quiet", false, "Minimal output")
@@ -234,8 +234,8 @@ func handleSessionCleanup(profile string, args []string) {
 		fs.PrintDefaults()
 	}
 
-	if err := fs.Parse(normalizeArgs(fs, args)); err != nil {
-		os.Exit(1)
+	if err := parseCLIFlags(fs, normalizeArgs(fs, args)); err != nil {
+		exitCLI(1)
 	}
 
 	quietMode := *quiet || *quietShort
@@ -243,13 +243,13 @@ func handleSessionCleanup(profile string, args []string) {
 
 	if *days < 0 {
 		out.Error("--days must be zero or positive", ErrCodeInvalidOperation)
-		os.Exit(1)
+		exitCLI(1)
 	}
 
 	storage, instances, groups, err := loadSessionData(profile)
 	if err != nil {
 		out.Error(err.Error(), ErrCodeInvalidOperation)
-		os.Exit(1)
+		exitCLI(1)
 	}
 
 	now := time.Now()
@@ -310,7 +310,7 @@ func handleSessionCleanup(profile string, args []string) {
 		return
 	}
 
-	removed := bulkRemoveSessions(out, storage, instances, groups, candidates, *pruneWorktree)
+	removed := bulkRemoveSessions(out, storage, instances, groups, candidates, *pruneWorktree, newWorktreeRemovalGuard(profile), *force)
 
 	msg := fmt.Sprintf("Removed %d dead session(s).", len(removed))
 	if pinnedSkipped > 0 {

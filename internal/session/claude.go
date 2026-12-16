@@ -2,7 +2,6 @@ package session
 
 import (
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -10,11 +9,19 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/asheshgoplani/agent-deck/internal/sandboxguard"
 )
 
 // claudeDirNameRegex matches any character that's not alphanumeric or hyphen
 // Claude Code replaces all such characters with hyphens in project directory names
 var claudeDirNameRegex = regexp.MustCompile(`[^a-zA-Z0-9-]`)
+
+// claudeProjectDirNameRegex accepts exactly the alphabet ConvertToClaudeDirName
+// emits: one non-empty path component with no separator and no "..". It is
+// the bound claudeProjectDir enforces before a project path chosen by a
+// caller (the web API accepts one in a request body) selects a directory.
+var claudeProjectDirNameRegex = regexp.MustCompile(`^[a-zA-Z0-9-]+$`)
 
 // uuidSessionFileRegex matches UUID-format JSONL session filenames.
 var uuidSessionFileRegex = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jsonl$`)
@@ -139,14 +146,16 @@ func ConvertToClaudeDirName(path string) string {
 	return claudeDirNameRegex.ReplaceAllString(path, "-")
 }
 
-// ClaudeProject represents a project entry in Claude's config
-type ClaudeProject struct {
-	LastSessionId string `json:"lastSessionId"`
-}
-
-// ClaudeConfig represents the structure of .claude.json
-type ClaudeConfig struct {
-	Projects map[string]ClaudeProject `json:"projects"`
+// claudeProjectDir returns configDir/projects/<encoded> and true when encoded
+// is a single safe path component, which is what ConvertToClaudeDirName
+// always produces. Anything else (empty, a separator, "..") yields false so a
+// caller-supplied project path can never select a directory outside the
+// projects tree of the config dir.
+func claudeProjectDir(configDir, encoded string) (string, bool) {
+	if !claudeProjectDirNameRegex.MatchString(encoded) {
+		return "", false
+	}
+	return filepath.Join(configDir, "projects", encoded), true
 }
 
 // LocalMCP represents an MCP defined in a local .mcp.json file
@@ -225,29 +234,6 @@ var (
 	mcpCacheTimes  = make(map[string]time.Time)
 )
 
-// MCPServer represents an MCP with its enabled state
-type MCPServer struct {
-	Name    string
-	Source  string // "local", "global", "project"
-	Enabled bool
-}
-
-// ProjectMCPSettings represents .claude/settings.local.json
-type ProjectMCPSettings struct {
-	EnableAllProjectMcpServers bool     `json:"enableAllProjectMcpServers,omitempty"`
-	EnabledMcpjsonServers      []string `json:"enabledMcpjsonServers,omitempty"`
-	DisabledMcpjsonServers     []string `json:"disabledMcpjsonServers,omitempty"`
-}
-
-// MCPMode indicates how MCP enabling/disabling is configured
-type MCPMode int
-
-const (
-	MCPModeDefault   MCPMode = iota // No explicit config, all enabled
-	MCPModeWhitelist                // enabledMcpjsonServers is set
-	MCPModeBlacklist                // disabledMcpjsonServers is set
-)
-
 // GetMCPInfo retrieves MCP server information for a project path (cached)
 // It reads from three sources:
 // 1. Global MCPs: CLAUDE_CONFIG_DIR/.claude.json → mcpServers
@@ -279,10 +265,9 @@ func GetMCPInfo(projectPath string) *MCPInfo {
 // getMCPInfoUncached reads MCP info from disk (called by cached wrapper)
 func getMCPInfoUncached(projectPath string) *MCPInfo {
 	info := &MCPInfo{}
-	configDir := GetClaudeConfigDir()
 
 	// Read .claude.json for global and project MCPs
-	configFile := filepath.Join(configDir, ".claude.json")
+	configFile := claudeConfigFilePath()
 	if data, err := os.ReadFile(configFile); err == nil {
 		var config claudeConfigForMCP
 		if json.Unmarshal(data, &config) == nil {
@@ -368,6 +353,11 @@ type resolveOpts struct {
 // group config_dir also beats env (#1508) so both chains agree that a
 // config.toml-scoped group override wins over a shell-wide CLAUDE_CONFIG_DIR.
 func resolveClaudeConfigDir(opts resolveOpts) (path, source string) {
+	path, source = resolveClaudeConfigDirUnguarded(opts)
+	return sandboxedToolDir("Claude config dir (source "+source+")", path), source
+}
+
+func resolveClaudeConfigDirUnguarded(opts resolveOpts) (path, source string) {
 	userConfig, _ := LoadUserConfig()
 
 	groupPath := opts.groupPath
@@ -466,17 +456,16 @@ func envClaudeConfigDirIgnoringScratchLeak() string {
 	return expanded
 }
 
+// AmbientClaudeConfigDir returns the CLAUDE_CONFIG_DIR of this process's
+// environment as the resolver reads it (a worker-scratch leak ignored), or "".
+func AmbientClaudeConfigDir() string {
+	return envClaudeConfigDirIgnoringScratchLeak()
+}
+
 // GetClaudeConfigDir returns the Claude config directory for the active profile.
 func GetClaudeConfigDir() string {
 	path, _ := resolveClaudeConfigDir(resolveOpts{})
 	return path
-}
-
-// IsClaudeConfigDirExplicit returns true when any priority level (env,
-// profile, global) sets the dir.
-func IsClaudeConfigDirExplicit() bool {
-	_, source := resolveClaudeConfigDir(resolveOpts{})
-	return source != "default"
 }
 
 // GetClaudeConfigDirForGroup returns the Claude config directory, walking
@@ -486,31 +475,18 @@ func GetClaudeConfigDirForGroup(groupPath string) string {
 	return path
 }
 
-// IsClaudeConfigDirExplicitForGroup returns true when any priority level sets the dir.
-func IsClaudeConfigDirExplicitForGroup(groupPath string) bool {
-	_, source := resolveClaudeConfigDir(resolveOpts{groupPath: groupPath})
-	return source != "default"
-}
-
 // GetClaudeConfigDirSourceForGroup returns (path, source) for the group chain.
 // Sources: "env", "group", "profile", "global", "default".
 func GetClaudeConfigDirSourceForGroup(groupPath string) (path, source string) {
 	return resolveClaudeConfigDir(resolveOpts{groupPath: groupPath})
 }
 
-// conductorNameFromInstance extracts the conductor name from an Instance's
-// Title. Returns "" for non-conductor sessions. Mirrors the canonical pattern
-// used in env.go getConductorEnv (line 267) — single source of truth for
-// conductor name derivation from a session.
+// conductorNameFromInstance returns the conductor name of inst, or "" for
+// non-conductor sessions. Delegates to Instance.ResolveConductorName
+// (conductor_identity.go), the single source of truth: stable stored name
+// first, decorated-title fallback for old records.
 func conductorNameFromInstance(inst *Instance) string {
-	if inst == nil {
-		return ""
-	}
-	name := strings.TrimPrefix(inst.Title, "conductor-")
-	if name == "" || name == inst.Title {
-		return ""
-	}
-	return name
+	return inst.ResolveConductorName()
 }
 
 // GetClaudeConfigDirForInstance returns the Claude config directory for
@@ -521,8 +497,8 @@ func conductorNameFromInstance(inst *Instance) string {
 // Priority (most-specific → least-specific):
 //
 //  1. Instance.Account (#924) → [profiles.<account>.claude].config_dir
-//  2. [conductors.<name>.claude].config_dir — consulted only when
-//     Instance.Title starts with "conductor-"
+//  2. [conductors.<name>.claude].config_dir — consulted only when the
+//     instance resolves to a conductor (ResolveConductorName)
 //  3. [groups."<group>".claude].config_dir
 //  4. CLAUDE_CONFIG_DIR env var
 //  5. [profiles.<profile>.claude].config_dir
@@ -550,11 +526,94 @@ func GetClaudeConfigDirSourceForInstance(inst *Instance) (path, source string) {
 	return resolveClaudeConfigDir(resolveOpts{inst: inst})
 }
 
+// GetClaudeConfigDirForInstanceInGroup resolves the config dir the instance
+// WOULD have if its GroupPath were groupPath, without mutating the instance.
+// Used by `session move --group` (#2086 follow-up) to compute the destination
+// config dir from the group the session is about to land in. Priority is
+// unchanged: Instance.Account and conductor still beat the group level.
+// Passing "" falls back to inst.GroupPath, i.e. it is then identical to
+// GetClaudeConfigDirForInstance.
+func GetClaudeConfigDirForInstanceInGroup(inst *Instance, groupPath string) string {
+	path, _ := resolveClaudeConfigDir(resolveOpts{inst: inst, groupPath: groupPath})
+	return path
+}
+
 // IsClaudeConfigDirExplicitForInstance returns true if ANY priority level
 // sets a config dir for this Instance.
 func IsClaudeConfigDirExplicitForInstance(inst *Instance) bool {
 	_, source := resolveClaudeConfigDir(resolveOpts{inst: inst})
 	return source != "default"
+}
+
+// Config-dir source labels that only SpawnClaudeConfigDirForInstance can
+// return. The rest come from resolveClaudeConfigDir.
+const (
+	// ClaudeConfigSourceWorkerScratch means the running process was handed the
+	// per-session scratch home agent-deck prepared for it.
+	ClaudeConfigSourceWorkerScratch = "worker-scratch"
+	// ClaudeConfigSourceAmbient means agent-deck exported nothing, so the
+	// process inherited whatever CLAUDE_CONFIG_DIR its shell had. The path
+	// returned alongside it is where the resolver would land, which is a
+	// well-founded guess and not an observation.
+	ClaudeConfigSourceAmbient = "ambient"
+)
+
+// SpawnClaudeConfigDirForInstance returns the CLAUDE_CONFIG_DIR the spawned
+// claude process actually runs under, with a label for how it was decided.
+//
+// It exists because GetClaudeConfigDirForInstance answers a different question.
+// That function resolves which *account* a session belongs to — the user's
+// intent — and deliberately ignores worker-scratch dirs, because a scratch home
+// is an ephemeral mirror and must never be mistaken for a credential source.
+// But the scratch home is exactly what the process is handed at spawn, and
+// therefore exactly where its CLAUDE.md, settings.json, skills and projects
+// come from. A reader asking "what is loaded into this session" who is shown
+// the profile dir is shown files that are not the ones being read: on a real
+// session that meant listing two phantom memory files and missing the one the
+// harness actually loaded.
+//
+// The gate is reproduced from the spawn builders (buildClaudeCommandWithMessage
+// / buildBashExportPrefix / buildClaudeResumeCommand, issue #949) rather than
+// re-invented, so this cannot drift from what is really exported:
+//
+//  1. no prepared scratch, or the scratch is gone from disk → the resolved dir
+//  2. scratch prepared but the config-dir gate is closed (nothing explicit) →
+//     dormant scratch, the process inherits the ambient dir
+//  3. otherwise → the scratch home
+//
+// A caller that needs to know whether the answer is observed or inferred should
+// test the source against [ClaudeConfigSourceAmbient].
+func SpawnClaudeConfigDirForInstance(inst *Instance) (path, source string) {
+	if inst == nil {
+		return "", ""
+	}
+	resolved, resolvedSource := resolveClaudeConfigDir(resolveOpts{inst: inst})
+	if !IsClaudeConfigDirExplicitForInstance(inst) {
+		// The gate is closed: agent-deck exports no CLAUDE_CONFIG_DIR at all,
+		// so any prepared scratch stays dormant and the process falls back to
+		// the harness's own default. Reporting the resolved default path is
+		// right; reporting it as if we had set it is not.
+		return resolved, ClaudeConfigSourceAmbient
+	}
+	scratch := strings.TrimSpace(inst.WorkerScratchConfigDir)
+	if scratch == "" {
+		// WorkerScratchConfigDir lives only on the process that prepared it —
+		// it is not a column in the instances table. A CLI invocation that
+		// loaded this session from state.db therefore sees it empty even while
+		// the running pane is reading a scratch home. The path is deterministic
+		// from the instance id, so recover it and let the filesystem decide.
+		scratch = WorkerScratchConfigDirFor(inst.ID)
+	}
+	if scratch == "" {
+		return resolved, resolvedSource
+	}
+	if info, err := os.Stat(scratch); err != nil || !info.IsDir() {
+		// Never created, or cleaned up since (a stopped session): whichever, no
+		// process is reading it now, and the resolved dir is what a fresh spawn
+		// would use.
+		return resolved, resolvedSource
+	}
+	return scratch, ClaudeConfigSourceWorkerScratch
 }
 
 // GetClaudeCommand returns the configured Claude command/alias
@@ -624,149 +683,32 @@ func (i *Instance) resolveClaudeLaunchModel(optsModel string) string {
 	return userConfig.GetGroupClaudeModel(i.GroupPath)
 }
 
-// GetClaudeSessionID returns the ACTIVE session ID for a project path
-// It first tries to find the currently running session by checking recently
-// modified .jsonl files, then falls back to lastSessionId from config
-func GetClaudeSessionID(projectPath string) (string, error) {
-	configDir := GetClaudeConfigDir()
-
-	// First, try to find active session from recently modified files
-	activeID := findActiveSessionID(configDir, projectPath)
-	if activeID != "" {
-		return activeID, nil
-	}
-
-	// Fall back to lastSessionId from config
-	configFile := filepath.Join(configDir, ".claude.json")
-	data, err := os.ReadFile(configFile)
-	if err != nil {
-		return "", fmt.Errorf("failed to read Claude config: %w", err)
-	}
-
-	var config ClaudeConfig
-	if err := json.Unmarshal(data, &config); err != nil {
-		return "", fmt.Errorf("failed to parse Claude config: %w", err)
-	}
-
-	// Look up project by path
-	if project, ok := config.Projects[projectPath]; ok {
-		if project.LastSessionId != "" {
-			return project.LastSessionId, nil
+// discoverLatestClaudeJSONLForInstance is discoverLatestClaudeJSONL for one
+// instance. A session on an account slot looks ONLY in its own config dir (the
+// one GetClaudeConfigDirForInstance, GetJSONLPath and LiveTranscriptPath
+// resolve): a wrong transcript is worse than none, so it must never adopt the
+// newest file of the default dir or of another slot. A session without a slot
+// keeps the process-wide dir.
+func discoverLatestClaudeJSONLForInstance(inst *Instance, projectPath string) (string, bool) {
+	if inst != nil && inst.Account != "" {
+		own := GetClaudeConfigDirForInstance(inst)
+		if own == "" {
+			return "", false
 		}
+		return discoverLatestClaudeJSONLIn(own, projectPath)
 	}
-
-	return "", fmt.Errorf("no session found for project: %s", projectPath)
+	return discoverLatestClaudeJSONLIn("", projectPath)
 }
 
-// findActiveSessionID looks for the most recently modified session file
-// This finds the CURRENTLY RUNNING session, not the last completed one
-func findActiveSessionID(configDir, projectPath string) string {
-	return findActiveSessionIDExcluding(configDir, projectPath, nil)
-}
-
-// findActiveSessionIDExcluding looks for the most recently modified session file,
-// skipping any session IDs in the exclude set. This prevents picking up a .jsonl
-// owned by another agent-deck instance when multiple sessions share the same project.
-func findActiveSessionIDExcluding(configDir, projectPath string, excludeIDs map[string]bool) string {
-	// Convert project path to Claude's directory format
-	// Claude replaces ALL non-alphanumeric chars (spaces, !, etc.) with hyphens
-	// /Users/master/Code cloud/!Project -> -Users-master-Code-cloud--Project
-	projectDirName := ConvertToClaudeDirName(projectPath)
-	projectDir := filepath.Join(configDir, "projects", projectDirName)
-
-	// Check if project directory exists
-	if _, err := os.Stat(projectDir); os.IsNotExist(err) {
-		return ""
-	}
-
-	// Find session files (UUID format, not agent-* files)
-	files, err := filepath.Glob(filepath.Join(projectDir, "*.jsonl"))
-	if err != nil || len(files) == 0 {
-		return ""
-	}
-
-	// UUID pattern for session files (compiled once at package level)
-	uuidPattern := uuidSessionFileRegex
-
-	var mostRecent string
-	var mostRecentTime time.Time
-
-	for _, file := range files {
-		base := filepath.Base(file)
-
-		// Skip agent files (agent-*.jsonl)
-		if strings.HasPrefix(base, "agent-") {
-			continue
-		}
-
-		// Only consider UUID-named files
-		if !uuidPattern.MatchString(base) {
-			continue
-		}
-
-		sessionID := strings.TrimSuffix(base, ".jsonl")
-
-		// Skip IDs owned by other agent-deck instances
-		if excludeIDs[sessionID] {
-			continue
-		}
-
-		info, err := os.Stat(file)
-		if err != nil {
-			continue
-		}
-
-		// Find the most recently modified file
-		if info.ModTime().After(mostRecentTime) {
-			mostRecentTime = info.ModTime()
-			mostRecent = sessionID
-		}
-	}
-
-	// Only return if modified within last 5 minutes (actively used)
-	if mostRecent != "" && time.Since(mostRecentTime) < 5*time.Minute {
-		return mostRecent
-	}
-
-	return ""
-}
-
-// discoverLatestClaudeJSONL resolves the newest UUID-named JSONL transcript
-// (by mtime) under Claude Code's canonical projects directory for the given
-// projectPath. Returns (uuid, true) on a hit — where uuid is the JSONL
-// basename stripped of the ".jsonl" suffix — and ("", false) when the
-// project dir is absent, empty, or contains zero UUID-named JSONLs.
-//
-// This helper is PURE: no side effects, no Instance mutation, no logging.
-// Phase 5 (REQ-7 / PERSIST-11..13) call site in Instance.Start() /
-// Instance.StartWithMessage() is responsible for write-through persistence
-// of the discovered UUID into i.ClaudeSessionID BEFORE spawn, and for
-// emitting the D-07 `resume: id=<uuid> reason=jsonl_discovery` log line.
-//
-// Semantic differences vs findActiveSessionID (claude.go:332):
-//   - NO 5-minute recency cap. findActiveSessionID detects a CURRENTLY
-//     running session for session-id reconciliation at instance.go:2602-2660;
-//     the cap is intentional there. Phase 5 picks a resume target at
-//     cold-boot/start time, where any JSONL however old is a legitimate
-//     candidate — a cap would silently break every cold resume.
-//   - No exclude-ID plumbing. Discovery at start time has no notion of
-//     "another agent-deck instance's session id to avoid".
-//
-// Path encoding mirrors sessionHasConversationData at instance.go:4845-4926
-// and findActiveSessionID at claude.go:340-344: EvalSymlinks on projectPath
-// first (resolves macOS /tmp → /private/tmp), then ConvertToClaudeDirName,
-// then join under GetClaudeConfigDir() + "/projects/" (falling back to
-// $HOME/.claude when GetClaudeConfigDir returns "").
-//
-// Errors are swallowed (returns "", false) — PERSIST-13 guarantees that an
-// absent / unreadable / empty project dir is NOT an error; the caller falls
-// through to the existing fresh-session branch.
-func discoverLatestClaudeJSONL(projectPath string) (string, bool) {
+// discoverLatestClaudeJSONLIn scans configDir; "" means the process-wide dir.
+func discoverLatestClaudeJSONLIn(configDir, projectPath string) (string, bool) {
 	if projectPath == "" {
 		return "", false
 	}
 
-	configDir := GetClaudeConfigDir()
+	if configDir == "" {
+		configDir = GetClaudeConfigDir()
+	}
 	if configDir == "" {
 		configDir = filepath.Join(os.Getenv("HOME"), ".claude")
 	}
@@ -781,9 +723,10 @@ func discoverLatestClaudeJSONL(projectPath string) (string, bool) {
 		encoded = "-"
 	}
 
-	projectDir := filepath.Join(configDir, "projects", encoded)
-	// #nosec G703 -- projectDir is derived from configDir (CLAUDE_CONFIG_DIR)
-	// joined with an encoded session ID; not from untrusted input.
+	projectDir, ok := claudeProjectDir(configDir, encoded)
+	if !ok {
+		return "", false
+	}
 	if _, err := os.Stat(projectDir); os.IsNotExist(err) {
 		return "", false
 	}
@@ -822,124 +765,105 @@ func discoverLatestClaudeJSONL(projectPath string) (string, bool) {
 	return bestUUID, true
 }
 
-// getProjectSettingsPath returns the path to .claude/settings.local.json for a project
-func getProjectSettingsPath(projectPath string) string {
-	return filepath.Join(projectPath, ".claude", "settings.local.json")
-}
-
-// readProjectMCPSettings reads the project's MCP settings file
-func readProjectMCPSettings(projectPath string) (*ProjectMCPSettings, error) {
-	settingsPath := getProjectSettingsPath(projectPath)
-	data, err := os.ReadFile(settingsPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			// No settings file = default (all enabled)
-			return &ProjectMCPSettings{}, nil
+// claudeConfigDirRootsForInstance returns every Claude config-dir root that
+// could plausibly hold this instance's transcript, symlink-resolved and
+// deduplicated:
+//
+//  1. GetClaudeConfigDirForInstance(inst) — the dir the resume/spawn code
+//     itself resolves (account/conductor/group/env/profile/global/default).
+//  2. The raw CLAUDE_CONFIG_DIR env var, in case it differs from (1) (the
+//     resolver can rank a more-specific TOML override above it).
+//  3. Every OTHER configured account slot's config_dir (#924) — a session
+//     can legitimately belong to an account other than Instance.Account
+//     right after an account switch that hasn't been persisted onto the
+//     instance yet, the exact #2301/#1815 incident shape.
+//  4. The bare default ~/.claude.
+//
+// Used by the #2301 continue-mode existence check
+// (buildClaudeResumeCommand) so it can't mistake "wrong root" for
+// "no transcript" the way a single process-wide GetClaudeConfigDir() call
+// does for any account/conductor/group-scoped instance.
+func claudeConfigDirRootsForInstance(inst *Instance) []string {
+	seen := make(map[string]bool)
+	var roots []string
+	add := func(dir string) {
+		if dir == "" {
+			return
 		}
-		return nil, fmt.Errorf("failed to read settings: %w", err)
-	}
-
-	var settings ProjectMCPSettings
-	if err := json.Unmarshal(data, &settings); err != nil {
-		return nil, fmt.Errorf("failed to parse settings: %w", err)
-	}
-
-	return &settings, nil
-}
-
-// GetMCPMode determines the MCP configuration mode for a project
-func GetMCPMode(projectPath string) MCPMode {
-	settings, err := readProjectMCPSettings(projectPath)
-	if err != nil {
-		return MCPModeDefault
-	}
-
-	// Whitelist takes priority if set
-	if len(settings.EnabledMcpjsonServers) > 0 {
-		return MCPModeWhitelist
-	}
-
-	// Check for blacklist
-	if len(settings.DisabledMcpjsonServers) > 0 {
-		return MCPModeBlacklist
-	}
-
-	return MCPModeDefault
-}
-
-// GetLocalMCPState returns Local MCPs with their enabled state
-func GetLocalMCPState(projectPath string) ([]MCPServer, error) {
-	// Get all Local MCPs from .mcp.json
-	mcpFile := filepath.Join(projectPath, ".mcp.json")
-	data, err := os.ReadFile(mcpFile)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil // No .mcp.json = no Local MCPs
+		resolved := dir
+		if r, err := filepath.EvalSymlinks(dir); err == nil {
+			resolved = r
 		}
-		return nil, fmt.Errorf("failed to read .mcp.json: %w", err)
+		if seen[resolved] {
+			return
+		}
+		seen[resolved] = true
+		roots = append(roots, resolved)
 	}
 
-	var mcpConfig projectMCPConfig
-	if err := json.Unmarshal(data, &mcpConfig); err != nil {
-		return nil, fmt.Errorf("failed to parse .mcp.json: %w", err)
+	add(GetClaudeConfigDirForInstance(inst))
+	add(envClaudeConfigDirIgnoringScratchLeak())
+
+	if userConfig, _ := LoadUserConfig(); userConfig != nil {
+		for name := range userConfig.Profiles {
+			add(userConfig.GetProfileClaudeConfigDir(name))
+		}
 	}
 
-	if len(mcpConfig.MCPServers) == 0 {
-		return nil, nil
+	if dir, err := sandboxguard.HomeJoin("Claude config dir (~/.claude)", ".claude"); err == nil {
+		add(dir)
 	}
 
-	// Get settings to determine enabled state
-	settings, err := readProjectMCPSettings(projectPath)
-	if err != nil {
-		return nil, err
-	}
-
-	mode := GetMCPMode(projectPath)
-
-	// Build result with enabled state
-	var servers []MCPServer
-	for name := range mcpConfig.MCPServers {
-		enabled := isMCPEnabled(name, settings, mode)
-		servers = append(servers, MCPServer{
-			Name:    name,
-			Source:  "local",
-			Enabled: enabled,
-		})
-	}
-
-	// Sort for consistent display
-	sort.Slice(servers, func(i, j int) bool {
-		return servers[i].Name < servers[j].Name
-	})
-
-	return servers, nil
+	return roots
 }
 
-// isMCPEnabled determines if an MCP is enabled based on settings and mode
-func isMCPEnabled(name string, settings *ProjectMCPSettings, mode MCPMode) bool {
-	switch mode {
-	case MCPModeWhitelist:
-		// Whitelist: enabled only if in enabledMcpjsonServers
-		for _, enabled := range settings.EnabledMcpjsonServers {
-			if enabled == name {
-				return true
+// transcriptEvidenceAcrossRoots reports whether ANY of the given Claude
+// config-dir roots holds a transcript for projectPath (found), and whether
+// any root could not be conclusively checked, e.g. a permission error
+// (uncertain). A root that simply doesn't exist is confirmed-empty, not
+// uncertain — only a real read failure counts, since it means the root's
+// true contents are unknown rather than known-absent.
+//
+// Callers must fail towards "a transcript might exist" whenever uncertain
+// is true: an unreadable root is exactly the case where guessing "no
+// transcript" risks silently discarding a real, resumable conversation.
+func transcriptEvidenceAcrossRoots(projectPath string, roots []string) (found bool, uncertain bool) {
+	resolvedPath := projectPath
+	if resolved, err := filepath.EvalSymlinks(projectPath); err == nil {
+		resolvedPath = resolved
+	}
+	encoded := ConvertToClaudeDirName(resolvedPath)
+	if encoded == "" {
+		encoded = "-"
+	}
+
+	for _, configDir := range roots {
+		projectDir, ok := claudeProjectDir(configDir, encoded)
+		if !ok {
+			return false, false
+		}
+		entries, err := os.ReadDir(projectDir)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			uncertain = true
+			continue
+		}
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			base := e.Name()
+			if strings.HasPrefix(base, "agent-") {
+				continue
+			}
+			if uuidSessionFileRegex.MatchString(base) {
+				return true, false
 			}
 		}
-		return false
-
-	case MCPModeBlacklist:
-		// Blacklist: enabled unless in disabledMcpjsonServers
-		for _, disabled := range settings.DisabledMcpjsonServers {
-			if disabled == name {
-				return false
-			}
-		}
-		return true
-
-	default:
-		// Default: all enabled
-		return true
 	}
+	return false, uncertain
 }
 
 // PruneMCPCache removes cache entries older than maxAge to prevent unbounded growth.
@@ -977,136 +901,4 @@ func ClearMCPCache(projectPath string) {
 		delete(mcpCacheTimes, parent)
 		currentPath = parent
 	}
-}
-
-// ToggleLocalMCP toggles a Local MCP on/off
-// It respects the existing mode (whitelist vs blacklist) or initializes with blacklist
-func ToggleLocalMCP(projectPath, mcpName string) error {
-	// Read current settings (preserving other fields)
-	settingsPath := getProjectSettingsPath(projectPath)
-	var rawSettings map[string]interface{}
-
-	data, err := os.ReadFile(settingsPath)
-	if err != nil {
-		if !os.IsNotExist(err) {
-			return fmt.Errorf("failed to read settings: %w", err)
-		}
-		// File doesn't exist, start fresh
-		rawSettings = make(map[string]interface{})
-	} else {
-		if err := json.Unmarshal(data, &rawSettings); err != nil {
-			return fmt.Errorf("failed to parse settings: %w", err)
-		}
-	}
-
-	// Detect mode
-	mode := GetMCPMode(projectPath)
-
-	// Get current enabled state
-	settings, _ := readProjectMCPSettings(projectPath)
-	currentlyEnabled := isMCPEnabled(mcpName, settings, mode)
-
-	// Toggle based on mode
-	switch mode {
-	case MCPModeWhitelist:
-		// Modify enabledMcpjsonServers
-		enabled := getStringSlice(rawSettings, "enabledMcpjsonServers")
-		if currentlyEnabled {
-			// Disable: remove from whitelist
-			enabled = removeFromSlice(enabled, mcpName)
-		} else {
-			// Enable: add to whitelist
-			enabled = appendIfMissing(enabled, mcpName)
-		}
-		rawSettings["enabledMcpjsonServers"] = enabled
-
-	case MCPModeBlacklist:
-		// Modify disabledMcpjsonServers
-		disabled := getStringSlice(rawSettings, "disabledMcpjsonServers")
-		if currentlyEnabled {
-			// Disable: add to blacklist
-			disabled = appendIfMissing(disabled, mcpName)
-		} else {
-			// Enable: remove from blacklist
-			disabled = removeFromSlice(disabled, mcpName)
-		}
-		rawSettings["disabledMcpjsonServers"] = disabled
-
-	default:
-		// No mode set, initialize with blacklist
-		if currentlyEnabled {
-			// Disable: add to blacklist
-			rawSettings["disabledMcpjsonServers"] = []string{mcpName}
-		}
-		// Enable does nothing (already enabled by default)
-	}
-
-	// Ensure .claude directory exists
-	claudeDir := filepath.Join(projectPath, ".claude")
-	if err := os.MkdirAll(claudeDir, 0755); err != nil {
-		return fmt.Errorf("failed to create .claude directory: %w", err)
-	}
-
-	// Write atomically (temp file + rename)
-	newData, err := json.MarshalIndent(rawSettings, "", "  ")
-	if err != nil {
-		return fmt.Errorf("failed to marshal settings: %w", err)
-	}
-
-	tmpPath := settingsPath + ".tmp"
-	if err := os.WriteFile(tmpPath, newData, 0600); err != nil {
-		return fmt.Errorf("failed to write temp file: %w", err)
-	}
-
-	if err := os.Rename(tmpPath, settingsPath); err != nil {
-		os.Remove(tmpPath) // Clean up on failure
-		return fmt.Errorf("failed to rename settings file: %w", err)
-	}
-
-	// Clear cache so changes are reflected
-	ClearMCPCache(projectPath)
-
-	return nil
-}
-
-// getStringSlice extracts a string slice from a map
-func getStringSlice(m map[string]interface{}, key string) []string {
-	val, ok := m[key]
-	if !ok {
-		return nil
-	}
-
-	arr, ok := val.([]interface{})
-	if !ok {
-		return nil
-	}
-
-	result := make([]string, 0, len(arr))
-	for _, v := range arr {
-		if s, ok := v.(string); ok {
-			result = append(result, s)
-		}
-	}
-	return result
-}
-
-// removeFromSlice removes a string from a slice
-func removeFromSlice(slice []string, item string) []string {
-	result := make([]string, 0, len(slice))
-	for _, s := range slice {
-		if s != item {
-			result = append(result, s)
-		}
-	}
-	return result
-}
-
-// appendIfMissing adds a string to a slice if not already present
-func appendIfMissing(slice []string, item string) []string {
-	for _, s := range slice {
-		if s == item {
-			return slice
-		}
-	}
-	return append(slice, item)
 }

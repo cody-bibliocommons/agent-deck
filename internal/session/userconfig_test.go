@@ -14,7 +14,7 @@ import (
 // isolateConfigHomeXDG redirects XDG_CONFIG_HOME at the test's already-set HOME
 // so XDG-aware config writes stay inside the same temp tree as HOME. Package
 // TestMain clears XDG by default so ordinary HOME-only tests track HOME; this
-// helper is for tests that write config through SaveUserConfig/CreateExampleConfig
+// helper is for tests that write config through SaveUserConfig
 // and should make that scope explicit. Call it AFTER setting HOME.
 func isolateConfigHomeXDG(t *testing.T) {
 	t.Helper()
@@ -401,36 +401,49 @@ func TestIsCodexCompatible_CustomToolCommands(t *testing.T) {
 	}
 }
 
-func TestCreateExampleConfigDocumentsCompatibleWith(t *testing.T) {
+func TestIsDevinCompatible_CustomToolCommands(t *testing.T) {
 	tmpDir := t.TempDir()
 	originalHome := os.Getenv("HOME")
 	os.Setenv("HOME", tmpDir)
 	defer os.Setenv("HOME", originalHome)
 	isolateConfigHomeXDG(t)
 
-	if err := CreateExampleConfig(); err != nil {
-		t.Fatalf("CreateExampleConfig: %v", err)
+	agentDeckDir := filepath.Join(tmpDir, ".agent-deck")
+	if err := os.MkdirAll(agentDeckDir, 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", agentDeckDir, err)
 	}
 
-	// Read back from wherever CreateExampleConfig actually wrote (XDG-aware;
-	// hardcoding the legacy ~/.agent-deck path breaks post-#1294 resolution).
-	configPath, err := GetUserConfigPath()
-	if err != nil {
-		t.Fatalf("GetUserConfigPath: %v", err)
+	cfg := &UserConfig{
+		Tools: map[string]ToolDef{
+			"my_devin_wrapper": {
+				Command:        "devin-wrapper",
+				CompatibleWith: "devin",
+			},
+			"my_devin_exact": {
+				Command: "DEVIN_TOKEN=abc devin --profile work",
+			},
+			"other": {
+				Command: "devin-wrapper",
+			},
+		},
 	}
-	data, err := os.ReadFile(configPath)
-	if err != nil {
-		t.Fatalf("ReadFile(%s): %v", configPath, err)
-	}
-	config := string(data)
 
-	for _, want := range []string{
-		`compatible_with - Built-in compatibility to mirror ("claude" or "codex")`,
-		`compatible_with = "codex"`,
-	} {
-		if !strings.Contains(config, want) {
-			t.Fatalf("example config missing %q", want)
-		}
+	if err := SaveUserConfig(cfg); err != nil {
+		t.Fatalf("SaveUserConfig: %v", err)
+	}
+	ClearUserConfigCache()
+
+	if !IsDevinCompatible("devin") {
+		t.Fatal("built-in devin should be Devin-compatible")
+	}
+	if !IsDevinCompatible("my_devin_wrapper") {
+		t.Fatal("custom tool with compatible_with=devin should be Devin-compatible")
+	}
+	if !IsDevinCompatible("my_devin_exact") {
+		t.Fatal("custom tool with env-prefixed devin command should be Devin-compatible")
+	}
+	if IsDevinCompatible("other") {
+		t.Fatal("wrapper without compatible_with should not be Devin-compatible")
 	}
 }
 
@@ -650,6 +663,27 @@ func TestGetTheme_Light(t *testing.T) {
 	theme := GetTheme()
 	if theme != "light" {
 		t.Errorf("GetTheme: got %q, want %q", theme, "light")
+	}
+}
+
+func TestThemeColorOverrides(t *testing.T) {
+	tempDir := t.TempDir()
+	t.Setenv("HOME", tempDir)
+	isolateConfigHomeXDG(t)
+
+	config := &UserConfig{ThemeColors: map[string]map[string]string{
+		"dark": {"text": "#f0f0f0"},
+	}}
+	if err := SaveUserConfig(config); err != nil {
+		t.Fatalf("SaveUserConfig: %v", err)
+	}
+	ClearUserConfigCache()
+
+	if got := ThemeColorOverrides("dark")["text"]; got != "#f0f0f0" {
+		t.Errorf("ThemeColorOverrides(dark)[text] = %q, want #f0f0f0", got)
+	}
+	if got := ThemeColorOverrides("light"); got != nil {
+		t.Errorf("ThemeColorOverrides(light) = %v, want nil", got)
 	}
 }
 
@@ -1074,56 +1108,6 @@ show_notes = true
 
 	if !config.GetShowNotes() {
 		t.Error("GetShowNotes should be true when explicitly enabled")
-	}
-}
-
-func TestGetPreviewSettings(t *testing.T) {
-	// Setup: use temp directory with no config
-	tempDir := t.TempDir()
-	originalHome := os.Getenv("HOME")
-	os.Setenv("HOME", tempDir)
-	defer os.Setenv("HOME", originalHome)
-	ClearUserConfigCache()
-
-	// With no config, should return defaults (output true, analytics false)
-	settings := GetPreviewSettings()
-	if !settings.GetShowOutput() {
-		t.Error("GetPreviewSettings ShowOutput: should default to true")
-	}
-	if settings.GetShowAnalytics() {
-		t.Error("GetPreviewSettings ShowAnalytics: should default to false")
-	}
-}
-
-func TestGetPreviewSettings_FromConfig(t *testing.T) {
-	tempDir := t.TempDir()
-	originalHome := os.Getenv("HOME")
-	os.Setenv("HOME", tempDir)
-	defer os.Setenv("HOME", originalHome)
-	ClearUserConfigCache()
-
-	// Create config with custom preview settings
-	agentDeckDir := filepath.Join(tempDir, ".agent-deck")
-	_ = os.MkdirAll(agentDeckDir, 0700)
-
-	// Write config directly to test explicit false
-	configPath := filepath.Join(agentDeckDir, "config.toml")
-	content := `
-[preview]
-show_output = true
-show_analytics = false
-`
-	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
-		t.Fatalf("Failed to write config: %v", err)
-	}
-	ClearUserConfigCache()
-
-	settings := GetPreviewSettings()
-	if !settings.GetShowOutput() {
-		t.Error("GetPreviewSettings ShowOutput: should be true from config")
-	}
-	if settings.GetShowAnalytics() {
-		t.Error("GetPreviewSettings ShowAnalytics: should be false from config")
 	}
 }
 
@@ -1881,45 +1865,6 @@ func TestWatcherSettingsFromEmptyConfig(t *testing.T) {
 	}
 }
 
-func TestWatcherAlertsSettingsDefaults(t *testing.T) {
-	ClearUserConfigCache()
-
-	// Zero-value WatcherAlertsSettings (as if no [watcher.alerts] section in config.toml)
-	var as WatcherAlertsSettings
-
-	if got := as.GetDebounceMinutes(); got != 15 {
-		t.Errorf("GetDebounceMinutes() default = %d, want 15", got)
-	}
-	if as.Enabled {
-		t.Error("Enabled default should be false")
-	}
-	if len(as.Channels) != 0 {
-		t.Errorf("Channels default should be empty, got %v", as.Channels)
-	}
-
-	// Explicit override values override defaults
-	as = WatcherAlertsSettings{
-		Enabled:         true,
-		DebounceMinutes: 30,
-		Channels:        []string{"telegram", "slack"},
-	}
-	if got := as.GetDebounceMinutes(); got != 30 {
-		t.Errorf("GetDebounceMinutes() override = %d, want 30", got)
-	}
-	if !as.Enabled {
-		t.Error("Enabled override should be true")
-	}
-	if len(as.Channels) != 2 || as.Channels[0] != "telegram" || as.Channels[1] != "slack" {
-		t.Errorf("Channels override = %v, want [telegram slack]", as.Channels)
-	}
-
-	// Empty-config path: accessing via a zero-value UserConfig
-	var cfg UserConfig
-	if got := cfg.Watcher.Alerts.GetDebounceMinutes(); got != 15 {
-		t.Errorf("empty config: cfg.Watcher.Alerts.GetDebounceMinutes() = %d, want 15", got)
-	}
-}
-
 // TestDetachKey_ConfigurableViaToml exercises issue #434: the PTY-attach
 // detach byte is configurable from config.toml via BOTH [hotkeys].detach
 // (the canonical source) and [tmux].detach_key (the alias requested in #434,
@@ -2317,6 +2262,7 @@ func TestSaveUserConfig_OmitsZeroValueFields(t *testing.T) {
 		"[crush]",
 		"[hermes]",
 		"[global_search]",
+		"[recall]",
 		"[logs]",
 		"[mcp_pool]",
 		"[conductor]",
@@ -2567,16 +2513,16 @@ func TestSaveUserConfig_PreservesDefaultTrueBoolsSetToFalse(t *testing.T) {
 		t.Fatalf("LoadUserConfig: %v", err)
 	}
 
-	if loaded.MCPPool.GetAutoStart() {
+	if p := loaded.MCPPool.AutoStart; p == nil || *p {
 		t.Error("MCPPool.AutoStart: expected false after round-trip, got true")
 	}
-	if loaded.MCPPool.GetShutdownOnExit() {
+	if p := loaded.MCPPool.ShutdownOnExit; p == nil || *p {
 		t.Error("MCPPool.ShutdownOnExit: expected false after round-trip, got true")
 	}
 	if loaded.MCPPool.GetFallbackStdio() {
 		t.Error("MCPPool.FallbackStdio: expected false after round-trip, got true")
 	}
-	if loaded.MCPPool.GetShowStatus() {
+	if p := loaded.MCPPool.ShowStatus; p == nil || *p {
 		t.Error("MCPPool.ShowStatus: expected false after round-trip, got true")
 	}
 	if loaded.Logs.GetDebugCompress() {
@@ -2667,5 +2613,24 @@ func TestSaveUserConfig_OmitsUnsetGroupSort(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), `group_sort = "actionable"`) {
 		t.Errorf("config.toml must contain a set group_sort; got:\n%s", raw)
+	}
+}
+
+// #2153: the Keychain seed for sandboxes is opt-in and off by default.
+func TestDockerSettings_SeedCredentialsFromKeychain(t *testing.T) {
+	var cfg UserConfig
+	if _, err := toml.Decode("[docker]\nauto_cleanup = true\n", &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Docker.SeedCredentialsFromKeychain {
+		t.Error("seed_credentials_from_keychain must default to false")
+	}
+
+	cfg = UserConfig{}
+	if _, err := toml.Decode("[docker]\nseed_credentials_from_keychain = true\n", &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Docker.SeedCredentialsFromKeychain {
+		t.Error("seed_credentials_from_keychain = true must be honoured")
 	}
 }

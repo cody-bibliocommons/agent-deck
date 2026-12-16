@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,6 +31,8 @@ type fakeAgentT struct {
 	mute atomic.Bool
 	// pings counts ping requests received.
 	pings atomic.Int64
+	// denied counts requests refused for a verb the real agent denies.
+	denied atomic.Int64
 	// hung receives the id of every "hang" request, which never gets a
 	// reply; hangOn names one more verb that hangs the same way ("" for
 	// none), so a real read-only or mutating verb can be left unanswered.
@@ -43,6 +47,11 @@ type fakeAgentT struct {
 	pushDataStamped func(sessions, groups string, stamp int64)
 	// cancelled receives the id of every cancel line.
 	cancelled chan int64
+	// feedBare makes the agent acknowledge {"feed":"bare"} like a build
+	// with the bare feed; unset it refuses it like an older one.
+	// feedRequests counts feed requests either way.
+	feedBare     atomic.Bool
+	feedRequests atomic.Int64
 }
 
 // fakeAgent answers requests like the remote agent would, over pipes.
@@ -91,6 +100,13 @@ func newFakeAgent(t *testing.T, ready, refuseWatch bool) *fakeAgentT {
 				write(remoteChannelReply{ID: req.ID, Code: 2, Error: "verb not allowed over the channel"})
 				continue
 			}
+			if req.Feed != "" {
+				a.feedRequests.Add(1)
+				if a.feedBare.Load() {
+					write(remoteChannelReply{ID: req.ID})
+					continue
+				}
+			}
 			if req.Watch != "" || req.Unwatch {
 				if a.refuseWatch {
 					write(remoteChannelReply{ID: req.ID, Code: 2, Error: "verb not allowed over the channel"})
@@ -107,6 +123,10 @@ func newFakeAgent(t *testing.T, ready, refuseWatch bool) *fakeAgentT {
 			}
 			hangOn, _ := a.hangOn.Load().(string)
 			switch {
+			case RemoteAgentDeniesVerb(req.Args[0]):
+				// The real agent refuses these (remoteAgentArgsAllowed).
+				a.denied.Add(1)
+				write(remoteChannelReply{ID: req.ID, Code: 2, Error: "verb not allowed over the channel"})
 			case req.Args[0] == "hang" || (hangOn != "" && req.Args[0] == hangOn):
 				a.hung <- req.ID
 			case req.Args[0] == "fail":
@@ -953,6 +973,34 @@ func TestRemoteChannel_ChangeFromReplyHasDataOnlyForListings(t *testing.T) {
 		}
 		if got.Stamp != 7 {
 			t.Errorf("payload %q: stamp not carried", payload)
+		}
+	}
+}
+
+// A local deadline that expires while a mutating verb is in flight is NOT a
+// failure: Run deliberately never ends a mutating verb remotely at the
+// deadline (ssh.go, "Only a read may be ended remotely at the deadline"), so
+// the command may have run on the host already. Callers must refresh instead
+// of reporting "failed to delete".
+func TestIsRemoteTimedOut(t *testing.T) {
+	// The exact shape runExec returns: the ctx error wrapped with %w after
+	// "ssh command failed: ".
+	wrapped := fmt.Errorf("ssh command failed: %w: %s", context.DeadlineExceeded, "")
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"deadline bare", context.DeadlineExceeded, true},
+		{"deadline wrapped by ssh", wrapped, true},
+		{"os deadline", os.ErrDeadlineExceeded, true},
+		{"connection interrupted", errChannelInterrupted, false},
+		{"a refused command", fmt.Errorf("ssh command failed: exit status 1: session 'x' may still be working"), false},
+	}
+	for _, tc := range cases {
+		if got := IsRemoteTimedOut(tc.err); got != tc.want {
+			t.Errorf("%s: IsRemoteTimedOut = %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }

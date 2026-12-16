@@ -12,7 +12,7 @@ import (
 func handleHermesHooks(args []string) {
 	if len(args) == 0 {
 		printHermesHooksUsage(os.Stderr)
-		os.Exit(1)
+		exitCLI(1)
 	}
 
 	// A help request anywhere in the argument list must print usage and exit
@@ -30,11 +30,11 @@ func handleHermesHooks(args []string) {
 	case "uninstall":
 		handleHermesHooksUninstall()
 	case "status":
-		handleHermesHooksStatus()
+		runHermesHooksStatus(hooksStatusWantsJSON(args[1:]))
 	default:
 		fmt.Fprintf(os.Stderr, "Unknown hermes-hooks subcommand: %s\n", args[0])
 		printHermesHooksUsage(os.Stderr)
-		os.Exit(1)
+		exitCLI(1)
 	}
 }
 
@@ -46,7 +46,7 @@ func printHermesHooksUsage(w io.Writer) {
 	fmt.Fprintln(w, "Commands:")
 	fmt.Fprintln(w, "  install      Install agent-deck Hermes hooks")
 	fmt.Fprintln(w, "  uninstall    Remove agent-deck Hermes hooks")
-	fmt.Fprintln(w, "  status       Show Hermes hooks install status")
+	fmt.Fprintln(w, "  status       Show Hermes hooks install status (--json for machine output)")
 	fmt.Fprintln(w, "  help         Show this help message")
 }
 
@@ -55,7 +55,7 @@ func handleHermesHooksInstall() {
 	installed, err := session.InjectHermesHooks(configDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error installing Hermes hooks: %v\n", err)
-		os.Exit(1)
+		exitCLI(1)
 	}
 	if installed {
 		fmt.Println("Hermes hooks installed successfully.")
@@ -70,7 +70,7 @@ func handleHermesHooksUninstall() {
 	removed, err := session.RemoveHermesHooks(configDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error removing Hermes hooks: %v\n", err)
-		os.Exit(1)
+		exitCLI(1)
 	}
 	if removed {
 		fmt.Println("Hermes hooks removed successfully.")
@@ -79,10 +79,14 @@ func handleHermesHooksUninstall() {
 	}
 }
 
-func handleHermesHooksStatus() {
+func runHermesHooksStatus(asJSON bool) {
 	configDir := getHermesConfigDirForHooks()
 	installed := session.CheckHermesHooksInstalled(configDir)
 	configPath := filepath.Join(configDir, "config.yaml")
+	if asJSON {
+		printHooksStatusJSON(hooksStatusJSON{Kind: "hermes", State: simpleHooksState(installed), Config: configPath})
+		return
+	}
 
 	if installed {
 		fmt.Println("Status: INSTALLED")

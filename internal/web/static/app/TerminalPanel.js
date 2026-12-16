@@ -1,16 +1,33 @@
 // TerminalPanel.js -- Preact component wrapping xterm.js 6.0.0 terminal lifecycle
-// Ports createTerminalUI, connectWS, installTerminalTouchScroll from app.js
+// Ports createTerminalUI, connectWS from app.js (touch handling: terminalTouch.js)
 import { html } from 'htm/preact'
 import { useEffect, useRef, useCallback, useState } from 'preact/hooks'
-import { selectedIdSignal, authTokenSignal, wsStateSignal, readOnlySignal } from './state.js'
+import { effect } from '@preact/signals'
+import { selectedIdSignal, sessionsSignal, authTokenSignal, wsStateSignal, readOnlySignal, osc52ClipboardSignal } from './state.js'
 import { apiFetch } from './api.js'
-import { Terminal } from '@xterm/xterm'
-import { FitAddon } from '@xterm/addon-fit'
-import { WebglAddon } from '@xterm/addon-webgl'
 import { EmptyStateDashboard } from './EmptyStateDashboard.js'
 import { terminalKeymap } from './terminalKeys.js'
 import { createPasteHandler } from './terminalPaste.js'
-import { createTerminalLinkHandler } from './terminalLinks.js'
+import { installTerminalTouch } from './terminalTouch.js'
+import { registerOsc52Handler, trackTerminalGestures } from './terminalClipboard.js'
+import { createTerminalLinkHandler, createPlainUrlLinkProvider, installModifierClickLinks } from './terminalLinks.js'
+import { observeSession, shouldReattach, sessionStartedSignal, noteSessionStarted } from './terminalReconnect.js'
+
+// xterm and its addons are ~145 KB gzipped and only needed once a session is
+// selected, so they load on demand instead of in the first-paint payload (the
+// page is under the total-byte-weight budget in .lighthouserc.json). All three
+// resolve together, before the Terminal is built, so the WebGL renderer is
+// attached on first paint exactly as when they were static imports.
+let xtermModules = null
+function loadXterm() {
+  if (!xtermModules) {
+    xtermModules = Promise.all([
+      import('@xterm/xterm'), import('@xterm/addon-fit'), import('@xterm/addon-webgl'),
+    ]).then(([x, f, w]) => ({ Terminal: x.Terminal, FitAddon: f.FitAddon, WebglAddon: w.WebglAddon }))
+    xtermModules.catch(() => { xtermModules = null })
+  }
+  return xtermModules
+}
 
 // Mobile detection: pointer:coarse for touch devices
 function isMobileDevice() {
@@ -19,55 +36,15 @@ function isMobileDevice() {
 }
 
 // Build WebSocket URL for a session (same pattern as app.js wsURLForSession)
-function wsURLForSession(sessionId, token) {
+function wsURLForSession(sessionId, token, ignoreSize) {
   const wsProto = window.location.protocol === 'https:' ? 'wss' : 'ws'
   const url = new URL(
     wsProto + '://' + window.location.host + '/ws/session/' + encodeURIComponent(sessionId)
   )
+  // A phone attaches with ignore-size so it never shrinks the shared window.
+  if (ignoreSize) url.searchParams.set('ignore-size', '1')
   if (token) url.searchParams.set('token', token)
   return url.toString()
-}
-
-// Install touch-to-scroll on the terminal container.
-// PERF-E: takes the shared AbortController so every listener registered here
-// is torn down by the single controller.abort() in the useEffect cleanup. No
-// local dispose() return value is needed.
-function installTouchScroll(container, xtermEl, controller) {
-  if (!container || !xtermEl) return
-
-  let active = false
-  let lastY = 0
-
-  function onTouchStart(event) {
-    if (!event.touches || event.touches.length !== 1) return
-    active = true
-    lastY = event.touches[0].clientY
-  }
-
-  function onTouchMove(event) {
-    if (!active || !event.touches || event.touches.length !== 1) return
-    event.preventDefault()
-    const y = event.touches[0].clientY
-    const delta = lastY - y
-    lastY = y
-    if (xtermEl && delta !== 0) {
-      xtermEl.dispatchEvent(
-        new WheelEvent('wheel', {
-          deltaY: delta,
-          deltaMode: 0,
-          bubbles: true,
-          cancelable: true,
-        })
-      )
-    }
-  }
-
-  function onTouchEnd() { active = false }
-
-  container.addEventListener('touchstart', onTouchStart, { capture: true, passive: true, signal: controller.signal })
-  container.addEventListener('touchmove', onTouchMove, { capture: true, passive: false, signal: controller.signal })
-  container.addEventListener('touchend', onTouchEnd, { capture: true, passive: true, signal: controller.signal })
-  container.addEventListener('touchcancel', onTouchEnd, { capture: true, passive: true, signal: controller.signal })
 }
 
 export function TerminalPanel() {
@@ -94,7 +71,7 @@ export function TerminalPanel() {
 
   // Cleanup function: dispose terminal, close WS, remove observers.
   // PERF-E: a single controller.abort() detaches every event listener
-  // registered inside the main useEffect (8 total: 4 touch, 1 window
+  // registered inside the main useEffect (5 touch incl. the tap mousedown guard, 1 window
   // resize, 4 ws).
   const cleanup = useCallback(() => {
     const ctx = ctxRef.current
@@ -127,12 +104,35 @@ export function TerminalPanel() {
     // #782: a fresh session connection clears any prior fatal banner.
     setFatalError(null)
 
+    let cancelled = false
+    let teardown = null
+    loadXterm().then(({ Terminal, FitAddon, WebglAddon }) => {
+      if (cancelled) return
+      teardown = start(Terminal, FitAddon, WebglAddon)
+    }, () => {
+      // The chunk fetch failed (offline, server restart, new deploy). loadXterm
+      // already dropped its cached rejection, so Retry really re-fetches.
+      if (cancelled) return
+      setFatalError({
+        loadFailed: true,
+        message: 'The terminal code could not be downloaded.',
+        hint: 'Check your connection, then retry.',
+      })
+    })
+    return () => {
+      cancelled = true
+      if (teardown) teardown()
+    }
+
+    function start(Terminal, FitAddon, WebglAddon) {
     const container = containerRef.current
     const token = authTokenSignal.value
     const mobile = isMobileDevice()
     // macOS gates the Cmd/Option line-editing remaps (terminalKeymap); other
     // platforms keep their native Home/End/Ctrl-arrow behavior untouched.
     const isMac = /mac/i.test(navigator.platform || '') || /mac/i.test(navigator.userAgent || '')
+
+    const linkHandler = createTerminalLinkHandler()
 
     // Create Terminal
     const terminal = new Terminal({
@@ -144,10 +144,16 @@ export function TerminalPanel() {
       // Issue #1682: replaces xterm's built-in OSC-8 activate handler, which
       // confirms on every link. Ours skips the confirm for `[web]
       // trusted_domains` hosts and honors `confirm_link_open`.
-      linkHandler: createTerminalLinkHandler(),
+      linkHandler,
+      // Issue #2372: on macOS, Option-drag makes a native selection past an
+      // app's mouse capture (Claude Code, tmux `mouse on`), matching iTerm2 and
+      // Terminal.app. xterm defaults this off, which leaves no modifier that
+      // can select text in those sessions on a Mac.
+      macOptionClickForcesSelection: true,
       scrollback: 10000,
       theme: {
-        background: '#0a1220',
+        // Match .term-frame so the viewport doesn't look like a tinted patch.
+        background: '#0b0f1a',
         foreground: '#d9e2ec',
         cursor: '#9ecbff',
       },
@@ -156,6 +162,17 @@ export function TerminalPanel() {
     const fitAddon = new FitAddon()
     terminal.loadAddon(fitAddon)
     terminal.open(container)
+
+    // Issue #2372: copy a selection as it is made, like iTerm2's copy-on-select.
+    // An empty selection is skipped so a stray click never clears the
+    // clipboard, and navigator.clipboard is absent on plain-http origins other
+    // than localhost, where this quietly does nothing.
+    terminal.onSelectionChange(() => {
+      const text = terminal.getSelection()
+      if (text && navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText(text).catch(() => {})
+      }
+    })
 
     // WebGL renderer with canvas fallback
     try {
@@ -189,12 +206,10 @@ export function TerminalPanel() {
     const controller = new AbortController()
 
     // PERF-D: hint the browser to preload the WebGL addon in parallel with
-    // the WebSocket open. The static import at the top of this file still
-    // does the actual load — the <link rel="preload"> tag only nudges the
-    // browser to fetch the bytes early rather than deferring until the
-    // module graph walks to addon-webgl. Pitfall 5: we do NOT switch to a
-    // dynamic import() here because that causes a renderer switch FOUC +
-    // tmux byte race during the gap. Desktop only (mobile skips WebGL).
+    // the WebSocket open. loadXterm() (top of this file) does the actual
+    // load, before the Terminal exists, so there is no renderer switch FOUC
+    // or tmux byte race; this tag only nudges an early fetch. Desktop only
+    // (mobile skips WebGL).
     // The preload <link> is bound to controller.signal so it is removed
     // when the terminal unmounts, preventing stale tags from accumulating
     // across session reconnects.
@@ -256,9 +271,25 @@ export function TerminalPanel() {
       signal: controller.signal,
     })
 
-    // Touch scrolling for mobile -- listeners attach via the shared
-    // AbortController (PERF-E). No local dispose handle is needed.
-    installTouchScroll(container, terminal.element, controller)
+    // Touch: one-finger drag scrolls, one-finger tap focuses so the phone
+    // keyboard opens (#2680; tap-to-focus idea from #2765). Read-only
+    // sessions never focus. Listeners attach via the shared AbortController
+    // (PERF-E). No local dispose handle is needed.
+    installTerminalTouch(container, terminal.element, {
+      focus: () => terminal.focus(),
+      isReadOnly: () => readOnlySignal.value,
+      controller,
+    })
+
+    // Issue #3475: plain-text http(s) and file:// URLs are links too, opened
+    // through the same handler and policy as OSC 8 links. terminal.dispose()
+    // drops the provider with the terminal.
+    terminal.registerLinkProvider(createPlainUrlLinkProvider(terminal, linkHandler))
+
+    // Issue #2675: Cmd-click (Ctrl-click off macOS) opens the hovered link even
+    // when the app captures the mouse (tmux `mouse on`, Claude Code), where a
+    // plain click goes to the app as mouse input.
+    installModifierClickLinks(container, linkHandler, { isMac, signal: controller.signal })
 
     // Keyboard input forwarding (desktop + mobile; server gates on ReadOnly).
     // sendInput is the single guarded path to the pane -- every producer
@@ -296,6 +327,17 @@ export function TerminalPanel() {
       })
     }
 
+    // #2370: OSC 52 copies from the pane (tmux copy mode, Claude Code's
+    // selection) reach the browser clipboard. Writes only; see
+    // registerOsc52Handler. Disposed with the terminal. WUI-1: gated by the
+    // live `[web] osc52_clipboard` and by real (trusted) keypresses, clicks
+    // and mouse releases in this panel's own container (default: within 2 s
+    // of one).
+    registerOsc52Handler(terminal, undefined, {
+      mode: () => osc52ClipboardSignal.value,
+      gestures: trackTerminalGestures(container, { signal: controller.signal }),
+    })
+
     terminal.writeln('Connecting to terminal...')
 
     // WebSocket connection
@@ -322,7 +364,7 @@ export function TerminalPanel() {
       ctx.wsReconnectEnabled = true
       wsStateSignal.value = 'connecting'
 
-      const ws = new WebSocket(wsURLForSession(sessionId, token))
+      const ws = new WebSocket(wsURLForSession(sessionId, token, mobile))
       ws.binaryType = 'arraybuffer'
       ctx.ws = ws
 
@@ -412,7 +454,29 @@ export function TerminalPanel() {
       clearTimeout(resizeTimer)
       cleanup()
     }
+    }
   }, [sessionId, reconnectKey, cleanup])
+
+  // #2432: a terminal halted by TMUX_SESSION_NOT_FOUND reattaches by itself
+  // once its session runs again, however it was started: the banner, the
+  // header or sidebar Start/Restart (noteSessionStarted), or the CLI/TUI
+  // (the SSE status turning live). Same rebuild as the banner's Restart:
+  // clear the banner and bump reconnectKey.
+  useEffect(() => {
+    if (!sessionId) return
+    let prev = null
+    return effect(() => {
+      const next = observeSession(sessionsSignal.value, sessionStartedSignal.value, sessionId, prev)
+      const ctx = ctxRef.current
+      const halted = !!ctx && ctx.sessionId === sessionId && !ctx.wsReconnectEnabled && !ctx.reattachQueued
+      if (prev && shouldReattach(prev, next, halted)) {
+        ctx.reattachQueued = true // one rebuild per halt; the new ctx starts clear
+        setFatalError(null)
+        setReconnectKey((k) => k + 1)
+      }
+      prev = next
+    })
+  }, [sessionId])
 
   if (!sessionId) {
     return html`<${EmptyStateDashboard} />`
@@ -426,13 +490,10 @@ export function TerminalPanel() {
   async function handleFatalRestart() {
     try {
       await apiFetch('POST', '/api/sessions/' + sessionId + '/restart')
-      setFatalError(null)
-      // #782 (codex review): bumping reconnectKey forces the main effect
-      // to tear down the disabled-reconnect ctx and rebuild a fresh
-      // terminal + WebSocket. Without this, ctx.wsReconnectEnabled stays
-      // false from the prior TMUX_SESSION_NOT_FOUND and the terminal
-      // never reattaches to the freshly-restarted tmux session.
-      setReconnectKey((k) => k + 1)
+      // #782 (codex review) / #2432: the reattach effect above clears the
+      // banner and bumps reconnectKey, rebuilding the terminal + WebSocket
+      // that the TMUX_SESSION_NOT_FOUND halt left with reconnect disabled.
+      noteSessionStarted(sessionId)
     } catch (_e) {
       // Errors surface via the global toast layer; leave the banner up.
     }
@@ -456,6 +517,9 @@ export function TerminalPanel() {
         <div role="alert"
              style=${{
                position: 'absolute', inset: '12px 12px auto 12px',
+               // #2432: above xterm's layers (link canvas, scrollbar at 11),
+               // which otherwise take the clicks meant for Restart.
+               zIndex: 20,
                border: '1px solid rgba(247,118,142,0.4)',
                background: 'rgba(22,22,30,0.95)',
                borderRadius: 'var(--radius-lg)',
@@ -465,11 +529,13 @@ export function TerminalPanel() {
           <div style="display: flex; align-items: flex-start; gap: 12px;">
             <span style="color: var(--tn-red); font-size: 18px; line-height: 1;">⚠</span>
             <div style="flex: 1; min-width: 0;">
-              <div style="font-weight: 600; color: var(--text-hi);">Terminal disconnected</div>
+              <div style="font-weight: 600; color: var(--text-hi);">${fatalError.loadFailed ? 'Terminal failed to load' : 'Terminal disconnected'}</div>
               <div style="font-size: 12.5px; color: var(--text); margin-top: 4px;">${fatalError.message}</div>
               ${fatalError.hint && html`<div style="font-size: 11.5px; color: var(--muted); margin-top: 6px;">${fatalError.hint}</div>`}
               <div style="display: flex; gap: 8px; margin-top: 10px;">
-                <button type="button" class="btn primary" onClick=${handleFatalRestart}>Restart session</button>
+                ${fatalError.loadFailed
+                  ? html`<button type="button" class="btn primary" onClick=${() => setReconnectKey((k) => k + 1)}>Retry</button>`
+                  : html`<button type="button" class="btn primary" onClick=${handleFatalRestart}>Restart session</button>`}
                 <button type="button" class="btn ghost" onClick=${() => setFatalError(null)}>Dismiss</button>
               </div>
             </div>

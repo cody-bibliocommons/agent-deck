@@ -44,20 +44,72 @@ type GroupDialog struct {
 	// the remote's own state DB via SSH instead of the local group tree; the
 	// create handler in home.go uses RemoteName() to pick the routing.
 	remoteName string
+
+	// Fzf-like live suggestions for the Default Path field in Create mode.
+	// suggestProvider supplies the candidate corpus (recents + group defaults)
+	// each time the dialog opens; typing fuzzy-filters it live, and path-shaped
+	// queries additionally pull filesystem subdirectory completions.
+	suggestProvider       func() []string
+	allPathSuggestions    []string // full candidate corpus from the provider
+	pathSuggestions       []string // filtered subset shown in the dropdown
+	pathSuggestionCursor  int      // highlighted index into pathSuggestions (-1 = none)
+	pathSuggestionsHidden bool     // true after Esc until the user types again
+}
+
+// groupDialogPathLabel labels the Default Path field. View also finds the
+// field's row by it to anchor the suggestions menu under the input.
+const groupDialogPathLabel = "Default Path: "
+
+// groupDialogInputWidth is the text inputs' width when the dialog has room.
+const groupDialogInputWidth = 30
+
+// groupDialogBaseWidth is the dialog's width when its content is short on a
+// terminal of up to 80 columns; past that it grows with the terminal
+// (scaledDialogWidth). groupDialogMaxWidth is how wide it grows, with the
+// terminal or to fit long group paths, parent or remote names.
+// fitDialogWidth still shrinks it on narrow terminals.
+const (
+	groupDialogBaseWidth = 44
+	groupDialogMaxWidth  = dialogMaxWidth
+)
+
+// groupDialogItemPadding is the move list's per-row padding (1 cell a side).
+const groupDialogItemPadding = 2
+
+// preferredWidth sizes the dialog to the wider of the shared terminal-scaled
+// width and its widest content row, so a nested group path or a long parent
+// name does not wrap on a terminal with room.
+func (g *GroupDialog) preferredWidth() int {
+	widest := 0
+	switch g.mode {
+	case GroupDialogMove:
+		for _, p := range g.groupPaths {
+			widest = max(widest, cellWidth(p)+groupDialogItemPadding)
+		}
+	case GroupDialogCreate:
+		if g.parentName != "" {
+			widest = max(widest, cellWidth("Parent: "+g.parentName))
+		}
+		if g.remoteName != "" {
+			widest = max(widest, cellWidth("Remote: "+g.remoteName))
+		}
+	}
+	base := scaledDialogWidth(groupDialogBaseWidth, groupDialogMaxWidth, g.width)
+	return contentDialogWidth(base, groupDialogMaxWidth, widest)
 }
 
 // NewGroupDialog creates a new group dialog
 func NewGroupDialog() *GroupDialog {
-	ti := textinput.New()
+	ti := newTextInput()
 	ti.Placeholder = "Group name"
 	ti.CharLimit = 50
-	ti.Width = 30
+	ti.Width = groupDialogInputWidth
 
 	// Issue #918: optional default working directory for new groups.
-	pi := textinput.New()
+	pi := newTextInput()
 	pi.Placeholder = "Default path (optional)"
 	pi.CharLimit = 1024
-	pi.Width = 30
+	pi.Width = groupDialogInputWidth
 
 	return &GroupDialog{
 		nameInput:  ti,
@@ -224,6 +276,7 @@ func (g *GroupDialog) ShowRename(currentPath, currentName string) {
 	g.nameInput.CursorEnd() // Issue #604: place cursor at end of pre-filled name.
 	// Issue #1068: must reset focusIndex and blur pathInput, otherwise stale
 	// state from a prior Create-dialog Tab routes keys to the invisible path.
+	g.resetPathInput() // also drops stale suggestion corpus (rename has no path field)
 	g.focusName()
 }
 
@@ -248,6 +301,7 @@ func (g *GroupDialog) ShowRenameSession(sessionID, currentName string) {
 	g.nameInput.CursorEnd() // Issue #604: place cursor at end of pre-filled name.
 	// Issue #1068: must reset focusIndex and blur pathInput, otherwise stale
 	// state from a prior Create-dialog Tab routes keys to the invisible path.
+	g.resetPathInput() // also drops stale suggestion corpus (rename has no path field)
 	g.focusName()
 }
 
@@ -292,12 +346,114 @@ func (g *GroupDialog) GetDefaultPath() string {
 	return strings.TrimSpace(g.pathInput.Value())
 }
 
+// SetSuggestProvider wires the candidate corpus source for the Default Path
+// suggestions. It is consulted each time the dialog opens in Create mode, so
+// recents captured since the last open are included.
+func (g *GroupDialog) SetSuggestProvider(fn func() []string) {
+	g.suggestProvider = fn
+}
+
+// SetPathSuggestions overrides the candidate corpus directly (used by tests
+// and by callers that want to pin the list for a single dialog session).
+func (g *GroupDialog) SetPathSuggestions(paths []string) {
+	g.allPathSuggestions = paths
+	g.filterPathSuggestions()
+}
+
+// refreshPathSuggestions pulls a fresh corpus from the provider (when wired)
+// and refilters. Called on every Create-mode open so stale candidates never
+// linger across dialogs.
+func (g *GroupDialog) refreshPathSuggestions() {
+	if g.suggestProvider != nil {
+		g.allPathSuggestions = g.suggestProvider()
+	}
+	g.pathSuggestionsHidden = false
+	g.filterPathSuggestions()
+}
+
+// filterPathSuggestions fuzzy-filters the corpus against the current input.
+// The first match stays highlighted, fzf-style, so Tab/Enter accept without
+// any arrow keys when the top hit is already right.
+func (g *GroupDialog) filterPathSuggestions() {
+	query := strings.TrimSpace(g.pathInput.Value())
+	if query == "" {
+		g.pathSuggestions = g.allPathSuggestions
+	} else {
+		g.pathSuggestions = filterPathSuggestions(g.allPathSuggestions, query)
+	}
+	switch {
+	case len(g.pathSuggestions) == 0:
+		g.pathSuggestionCursor = -1
+	case g.pathSuggestionCursor < 0 || g.pathSuggestionCursor >= len(g.pathSuggestions):
+		g.pathSuggestionCursor = 0
+	}
+}
+
+// IsPathDropdownVisible reports whether the live suggestion dropdown should be
+// rendered: Create mode, path field focused, at least one candidate, and not
+// explicitly dismissed with Esc.
+func (g *GroupDialog) IsPathDropdownVisible() bool {
+	return g.mode == GroupDialogCreate &&
+		g.focusIndex == 1 &&
+		!g.pathSuggestionsHidden &&
+		len(g.pathSuggestions) > 0
+}
+
+// navigatePathSuggestions moves the dropdown highlight by delta. Returns
+// false (caller falls through to other bindings, e.g. Root/Subgroup toggle)
+// when the dropdown has nothing to navigate.
+func (g *GroupDialog) navigatePathSuggestions(delta int) bool {
+	if !g.IsPathDropdownVisible() {
+		return false
+	}
+	total := len(g.pathSuggestions)
+	g.pathSuggestionCursor = ((g.pathSuggestionCursor+delta)%total + total) % total
+	return true
+}
+
+// ApplyHighlightedPathSuggestion writes the highlighted suggestion into the
+// input and hides the dropdown so the next Enter submits instead of
+// re-accepting. Returns false when no suggestion was highlighted (caller
+// proceeds with its own handling).
+func (g *GroupDialog) ApplyHighlightedPathSuggestion() bool {
+	if !g.IsPathDropdownVisible() || g.pathSuggestionCursor < 0 ||
+		g.pathSuggestionCursor >= len(g.pathSuggestions) {
+		return false
+	}
+	g.pathInput.SetValue(g.pathSuggestions[g.pathSuggestionCursor])
+	g.pathInput.SetCursor(len(g.pathInput.Value()))
+	g.pathSuggestionsHidden = true
+	return true
+}
+
+// DismissPathSuggestions hides the dropdown until the user types again.
+// Returns true when a visible dropdown was dismissed, so the parent can treat
+// Esc as "dismiss picker first, close dialog second".
+func (g *GroupDialog) DismissPathSuggestions() bool {
+	if !g.IsPathDropdownVisible() {
+		return false
+	}
+	g.pathSuggestionsHidden = true
+	return true
+}
+
 // resetPathInput clears the path field and blurs it. Called by every Show*
 // entry point so a previous Create dialog never leaks its path into a Rename.
+// In Create mode it also refreshes the suggestion corpus from the provider.
 func (g *GroupDialog) resetPathInput() {
 	g.pathInput.SetValue("")
 	g.pathInput.CursorEnd()
 	g.pathInput.Blur()
+	if g.mode == GroupDialogCreate {
+		g.refreshPathSuggestions() // also unhides and refilters (cursor clamped)
+		return
+	}
+	// Non-create modes expose no path field: drop any suggestion state so a
+	// stale dropdown can never be resurrected by a later Tab traversal.
+	g.allPathSuggestions = nil
+	g.pathSuggestions = nil
+	g.pathSuggestionsHidden = false
+	g.pathSuggestionCursor = -1
 }
 
 // focusName focuses the name input and updates the focus index accordingly.
@@ -411,6 +567,11 @@ func (g *GroupDialog) Update(msg tea.KeyMsg) (*GroupDialog, tea.Cmd) {
 	if g.mode == GroupDialogCreate {
 		switch msg.String() {
 		case "tab":
+			// Accept the highlighted path suggestion instead of advancing
+			// focus; the dropdown closes so the next Enter submits the form.
+			if g.ApplyHighlightedPathSuggestion() {
+				return g, nil
+			}
 			if g.focusIndex == 0 {
 				g.focusPath()
 			} else {
@@ -425,21 +586,47 @@ func (g *GroupDialog) Update(msg tea.KeyMsg) (*GroupDialog, tea.Cmd) {
 			}
 			return g, nil
 		case "up", "down":
-			// Issue #1536: Root/Subgroup toggle, rebound off Tab. No-op (falls
-			// through to the text input, which ignores Up/Down) when there is no
-			// group context to toggle into.
+			// Navigate the suggestion dropdown while it has matches to show;
+			// only when it does not (or the field is not focused) does Up/Down
+			// keep its Issue #1536 Root/Subgroup toggle role. No-op (falls
+			// through to the text input, which ignores Up/Down) when there is
+			// neither a dropdown nor a group context to toggle into.
+			delta := 1
+			if msg.String() == "up" {
+				delta = -1
+			}
+			if g.focusIndex == 1 && g.navigatePathSuggestions(delta) {
+				return g, nil
+			}
 			if g.CanToggle() {
 				g.ToggleRootSubgroup()
+				return g, nil
+			}
+		case "ctrl+n", "ctrl+p":
+			// Emacs-style navigation that never collides with the Root/Subgroup
+			// toggle or text cursor movement.
+			delta := 1
+			if msg.String() == "ctrl+p" {
+				delta = -1
+			}
+			if g.navigatePathSuggestions(delta) {
 				return g, nil
 			}
 		}
 	}
 
 	var cmd tea.Cmd
+	prevPath := g.pathInput.Value()
 	if g.focusIndex == 1 {
 		g.pathInput, cmd = g.pathInput.Update(msg)
 	} else {
 		g.nameInput, cmd = g.nameInput.Update(msg)
+	}
+	// Live filtering: any edit to the path field re-runs the fuzzy match and
+	// re-opens a dropdown previously dismissed with Esc.
+	if g.mode == GroupDialogCreate && g.pathInput.Value() != prevPath {
+		g.pathSuggestionsHidden = false
+		g.filterPathSuggestions()
 	}
 	return g, cmd
 }
@@ -450,16 +637,30 @@ func (g *GroupDialog) View() string {
 		return ""
 	}
 
+	// Responsive dialog width: grows with the content, shrinks with the terminal.
+	dialogWidth := fitDialogWidth(g.preferredWidth(), 30, g.width)
+	titleWidth := dialogWidth - 4
+
 	var title string
 	var content string
 
 	switch g.mode {
 	case GroupDialogCreate:
 		labelStyle := lipgloss.NewStyle().Foreground(ColorTextDim)
+		// A label (14 cells) plus a 30-cell input is wider than the 40-cell
+		// content of the box, and the centred block below then wrapped every
+		// line of the dialog. Shrink the inputs to what the box leaves.
+		// On a wider box the inputs grow with it, so a long name or default
+		// path does not scroll inside 30 cells.
+		inputWidth := max(min(grownInputWidth(groupDialogInputWidth, groupDialogBaseWidth, dialogWidth), titleWidth-14), 1)
+		setTextInputWidth(&g.nameInput, inputWidth)
+		setTextInputWidth(&g.pathInput, inputWidth)
 		// Issue #918: show "Name" + optional "Default Path" fields stacked.
 		nameRow := labelStyle.Render("Name:         ") + g.nameInput.View()
-		pathRow := labelStyle.Render("Default Path: ") + g.pathInput.View()
-		fields := nameRow + "\n" + pathRow
+		pathRow := labelStyle.Render(groupDialogPathLabel) + g.pathInput.View()
+		// Joined Left so both rows share one width: the dialog centres each
+		// line, and rows of equal width keep the two labels aligned.
+		fields := lipgloss.JoinVertical(lipgloss.Left, nameRow, pathRow)
 
 		if g.parentName != "" {
 			title = "Create Subgroup"
@@ -500,11 +701,16 @@ func (g *GroupDialog) View() string {
 		}
 	case GroupDialogRename:
 		title = "Rename Group"
+		setTextInputWidth(&g.nameInput, grownInputWidth(groupDialogInputWidth, groupDialogBaseWidth, dialogWidth))
 		content = g.nameInput.View()
 	case GroupDialogMove:
 		title = "Move to Group"
+		// A path wider than the box keeps its end (the target group) on
+		// one row instead of wrapping; the selection still uses the full path.
+		pathWidth := max(titleWidth-groupDialogItemPadding, 1)
 		var items []string
 		for i, groupPath := range g.groupPaths {
+			groupPath = truncateDisplayLeft(groupPath, pathWidth, "…")
 			if i == g.selected {
 				items = append(items, lipgloss.NewStyle().
 					Foreground(ColorBg).
@@ -522,24 +728,29 @@ func (g *GroupDialog) View() string {
 		content = strings.Join(items, "\n")
 	case GroupDialogRenameSession:
 		title = "Rename Session"
+		setTextInputWidth(&g.nameInput, grownInputWidth(groupDialogInputWidth, groupDialogBaseWidth, dialogWidth))
 		content = g.nameInput.View()
 	}
 
-	// Responsive dialog width
-	dialogWidth := fitDialogWidth(44, 30, g.width)
-	titleWidth := dialogWidth - 4
-
 	titleStyle := DialogTitleStyle.Width(titleWidth)
 	hintStyle := lipgloss.NewStyle().Foreground(ColorComment)
-	var hint string
+	// The hint stays on one row no wider than the dialog. A wider hint used
+	// to widen the centred JoinVertical below past the box, so every centred
+	// label (title, tabs, Name, Default Path) wrapped mid-phrase.
+	var hintItems []string
+	var hintDrop []int
 	switch {
+	case g.mode == GroupDialogCreate && g.IsPathDropdownVisible():
+		hintItems, hintDrop = []string{"↑↓ select", "Tab/Enter accept", "Esc dismiss"}, []int{0}
 	case g.mode == GroupDialogCreate && g.CanToggle():
-		hint = hintStyle.Render("↑↓ Root/Subgroup │ Tab next │ Shift+Tab prev │ Enter confirm │ Esc cancel")
+		hintItems = []string{"↑↓ Root/Subgroup", "Tab next", "Shift+Tab prev", "Enter confirm", "Esc cancel"}
+		hintDrop = []int{2, 0} // Shift+Tab prev, ↑↓ Root/Subgroup; never Tab next
 	case g.mode == GroupDialogCreate:
-		hint = hintStyle.Render("Tab next │ Shift+Tab prev │ Enter confirm │ Esc cancel")
+		hintItems, hintDrop = []string{"Tab next", "Shift+Tab prev", "Enter confirm", "Esc cancel"}, []int{1}
 	default:
-		hint = hintStyle.Render("Enter confirm │ Esc cancel")
+		hintItems = []string{"Enter confirm", "Esc cancel"}
 	}
+	hint := hintStyle.Render(renderDialogFooter(titleWidth, " │ ", hintItems, hintDrop...))
 
 	errContent := ""
 	if g.validationErr != "" {
@@ -561,12 +772,135 @@ func (g *GroupDialog) View() string {
 		Width(dialogWidth).
 		Render(dialogContent)
 
-	// Center the dialog
-	return lipgloss.Place(
+	placed := lipgloss.Place(
 		g.width,
 		g.height,
 		lipgloss.Center,
 		lipgloss.Center,
 		dialog,
 	)
+
+	// Overlay the path suggestion dropdown as a floating menu anchored to the
+	// Default Path row, so its appearance/disappearance never shifts layout.
+	if suggestionsOverlay := g.renderPathDropdown(); suggestionsOverlay != "" {
+		topRow, leftCol := dialogOrigin(g.width, g.height, lipgloss.Width(dialog), lipgloss.Height(dialog))
+		// Issue #3402: find the Default Path row in the rendered box instead
+		// of counting the lines above it. The header blocks (toggle tabs,
+		// Remote, Parent) vary per mode and long names wrap, and a counted
+		// offset that pointed at the row itself drew the menu over the input.
+		// The field follows every header, so the last match is the row.
+		dialogLines := strings.Split(dialog, "\n")
+		pathLine := -1
+		for i, line := range dialogLines {
+			if strings.Contains(stripAnsi(line), groupDialogPathLabel) {
+				pathLine = i
+			}
+		}
+		if pathLine >= 0 {
+			// Open on the row below the input, never over it. Columns:
+			// measure the row's own leading spaces so JoinVertical's
+			// centering can never skew the anchor.
+			overlayRow := topRow + pathLine + 1
+			overlayCol := leftCol + leadingVisibleSpaces(stripAnsi(dialogLines[pathLine]))
+			placed = overlayDropdown(placed, suggestionsOverlay, overlayRow, overlayCol)
+		}
+	}
+
+	return placed
+}
+
+// renderPathDropdown renders the Default Path suggestions as a standalone
+// bordered block for overlay positioning. Empty when nothing should show.
+func (g *GroupDialog) renderPathDropdown() string {
+	if !g.IsPathDropdownVisible() {
+		return ""
+	}
+
+	menuBg := dropdownMenuBg()
+	suggestionStyle := lipgloss.NewStyle().Foreground(ColorComment).Background(menuBg)
+	selectedStyle := lipgloss.NewStyle().Foreground(ColorCyan).Bold(true).Background(menuBg)
+
+	var b strings.Builder
+
+	maxShow := 5
+	if g.height > 0 && g.height <= 30 {
+		maxShow = 3
+	}
+	total := len(g.pathSuggestions)
+	startIdx := 0
+	endIdx := total
+	if total > maxShow {
+		startIdx = g.pathSuggestionCursor - maxShow/2
+		if startIdx < 0 {
+			startIdx = 0
+		}
+		endIdx = startIdx + maxShow
+		if endIdx > total {
+			endIdx = total
+			startIdx = endIdx - maxShow
+		}
+	}
+
+	if startIdx > 0 {
+		b.WriteString(suggestionStyle.Render(fmt.Sprintf("  ↑ %d more above", startIdx)))
+		b.WriteString("\n")
+	}
+	for i := startIdx; i < endIdx; i++ {
+		if i > startIdx {
+			b.WriteString("\n")
+		}
+		style := suggestionStyle
+		prefix := "  "
+		if i == g.pathSuggestionCursor {
+			style = selectedStyle
+			prefix = "▶ "
+		}
+		b.WriteString(style.Render(prefix + g.pathSuggestions[i]))
+	}
+	if endIdx < total {
+		b.WriteString("\n")
+		b.WriteString(suggestionStyle.Render(fmt.Sprintf("  ↓ %d more below", total-endIdx)))
+	}
+
+	// Footer: match count when filtered, plus the key hints.
+	var footerText string
+	if len(g.pathSuggestions) < len(g.allPathSuggestions) {
+		footerText = fmt.Sprintf(" %d/%d matches │ ↑↓ select │ Tab/Enter accept │ Esc dismiss ",
+			len(g.pathSuggestions), len(g.allPathSuggestions))
+	} else {
+		footerText = " ↑↓ select │ Tab/Enter accept │ Esc dismiss "
+	}
+	b.WriteString("\n")
+	b.WriteString(lipgloss.NewStyle().Foreground(ColorBorder).Background(menuBg).Render(footerText))
+
+	menuStyle := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(ColorBorder).
+		Background(menuBg).
+		Padding(0, 1)
+
+	return menuStyle.Render(b.String())
+}
+
+// leadingVisibleSpaces counts the space characters before the first
+// non-space character of an ANSI-stripped line.
+func leadingVisibleSpaces(s string) int {
+	n := 0
+	for _, r := range s {
+		if r != ' ' {
+			break
+		}
+		n++
+	}
+	return n
+}
+
+// restylePlaceholders re-applies the palette's placeholder colour to the
+// inputs this GroupDialog keeps, after a live theme switch.
+func (g *GroupDialog) restylePlaceholders() {
+	if g == nil {
+		return
+	}
+	restyleTextInput(&g.nameInput)
+	restyleTextInput(&g.pathInput)
 }

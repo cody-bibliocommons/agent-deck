@@ -2,6 +2,7 @@ package ui
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/asheshgoplani/agent-deck/internal/session"
@@ -71,6 +72,8 @@ func TestSettingsPanel_LoadConfig(t *testing.T) {
 		Updates: session.UpdateSettings{
 			CheckEnabled: boolPtr(false),
 			AutoUpdate:   true,
+			AutoInstall:  boolPtr(false),
+			AutoRestart:  boolPtr(false),
 		},
 		Logs: session.LogSettings{
 			MaxSizeMB:     20,
@@ -99,6 +102,9 @@ func TestSettingsPanel_LoadConfig(t *testing.T) {
 	}
 	if !panel.autoUpdate {
 		t.Error("autoUpdate should be true")
+	}
+	if panel.autoInstall || panel.autoRestart {
+		t.Errorf("autoInstall=%v autoRestart=%v, want both false from config", panel.autoInstall, panel.autoRestart)
 	}
 	if panel.logMaxSizeMB != 20 {
 		t.Errorf("logMaxSizeMB: got %d, want 20", panel.logMaxSizeMB)
@@ -165,8 +171,11 @@ func TestSettingsPanel_LoadConfig_DefaultTool(t *testing.T) {
 		{"pi", "pi", "pi"},
 		{"copilot", "copilot", "copilot"},
 		{"crush", "crush", "crush"},
+		{"muse", "muse", "muse"},
 		{"cursor", "cursor", "cursor"},
 		{"hermes", "hermes", "hermes"},
+		{"kimi", "kimi", "kimi"},
+		{"devin", "devin", "devin"},
 		{"empty", "", ""}, // None
 		{"unknown", "unknown-tool", ""},
 	}
@@ -194,13 +203,14 @@ func TestSettingsPanel_LoadConfig_CustomTools(t *testing.T) {
 			"openclaw": {},
 			"zeta":     {},
 			"claude":   {},
+			"kimi":     {},
 		},
 	}
 
 	panel.LoadConfig(config)
 
-	wantNames := []string{"Claude", "Gemini", "OpenCode", "Codex", "Pi", "Copilot", "Crush", "Cursor", "Hermes", "DeepSeek", "Kiro CLI", "Openclaw", "Zeta", "None"}
-	wantValues := []string{"claude", "gemini", "opencode", "codex", "pi", "copilot", "crush", "cursor", "hermes", "deepseek", "kiro-cli", "openclaw", "zeta", ""}
+	wantNames := []string{"Claude", "Gemini", "OpenCode", "OpenCode 2", "Codex", "Pi", "Copilot", "Crush", "Muse", "Cursor", "Hermes", "DeepSeek", "Oh My Pi", "Antigravity", "Kimi", "Devin", "Kiro CLI", "Openclaw", "Zeta", "None"}
+	wantValues := []string{"claude", "gemini", "opencode", "opencode2", "codex", "pi", "copilot", "crush", "muse", "cursor", "hermes", "deepseek", "omp", "antigravity", "kimi", "devin", "kiro-cli", "openclaw", "zeta", ""}
 
 	if !reflect.DeepEqual(panel.toolNames, wantNames) {
 		t.Fatalf("toolNames = %#v, want %#v", panel.toolNames, wantNames)
@@ -252,6 +262,8 @@ func TestSettingsPanel_GetConfig(t *testing.T) {
 	panel.claudeConfigDir = "~/.claude-custom"
 	panel.checkForUpdates = false
 	panel.autoUpdate = true
+	panel.autoInstall = false
+	panel.autoRestart = false
 	panel.logMaxSizeMB = 15
 	panel.logMaxLines = 8000
 	panel.removeOrphans = false
@@ -276,6 +288,12 @@ func TestSettingsPanel_GetConfig(t *testing.T) {
 	if !config.Updates.AutoUpdate {
 		t.Error("AutoUpdate should be true")
 	}
+	if config.Updates.AutoInstall == nil || *config.Updates.AutoInstall {
+		t.Error("AutoInstall should be *false")
+	}
+	if config.Updates.AutoRestart == nil || *config.Updates.AutoRestart {
+		t.Error("AutoRestart should be *false")
+	}
 	if config.Logs.MaxSizeMB != 15 {
 		t.Errorf("MaxSizeMB: got %d, want 15", config.Logs.MaxSizeMB)
 	}
@@ -293,6 +311,96 @@ func TestSettingsPanel_GetConfig(t *testing.T) {
 	}
 	if config.GlobalSearch.RecentDays != 45 {
 		t.Errorf("RecentDays: got %d, want 45", config.GlobalSearch.RecentDays)
+	}
+}
+
+func TestSettingsPanel_HermesYoloModeRoundTrips(t *testing.T) {
+	panel := NewSettingsPanel()
+	panel.LoadConfig(&session.UserConfig{Hermes: session.HermesSettings{YoloMode: true}})
+
+	if !panel.GetConfig().Hermes.YoloMode {
+		t.Fatal("configured Hermes YOLO mode was not preserved")
+	}
+
+	panel.visible = true
+	panel.cursor = int(SettingHermesYoloMode)
+	_, _, changed := panel.Update(tea.KeyMsg{Type: tea.KeySpace})
+	if !changed {
+		t.Fatal("Hermes YOLO mode toggle did not report a change")
+	}
+	if panel.GetConfig().Hermes.YoloMode {
+		t.Fatal("Hermes YOLO mode toggle was not saved")
+	}
+}
+
+func TestSettingsPanel_KimiOptions(t *testing.T) {
+	panel := NewSettingsPanel()
+	panel.LoadConfig(&session.UserConfig{Kimi: session.KimiSettings{
+		DefaultModel:   "configured-model",
+		PermissionMode: "always-ask",
+	}})
+	panel.visible = true
+	panel.SetSize(100, 60)
+
+	view := panel.View()
+	for _, want := range []string{"KIMI", "Permission mode", "Never Ask"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("Settings view missing %q: %q", want, view)
+		}
+	}
+	// default_model is TOML-only, like the other providers: the panel no
+	// longer surfaces it.
+	if strings.Contains(view, "Default model") {
+		t.Fatalf("Settings view must not expose Kimi default model (TOML-only): %q", view)
+	}
+
+	panel.cursor = int(SettingKimiPermissionMode)
+	panel.Update(tea.KeyMsg{Type: tea.KeyRight})
+
+	config := panel.GetConfig()
+	if config.Kimi.PermissionMode != session.KimiPermissionAskWhenNeeded {
+		t.Fatal("Kimi.PermissionMode != ask-when-needed, want true")
+	}
+}
+
+func TestSettingsPanel_KimiPermissionCyclesThree(t *testing.T) {
+	panel := NewSettingsPanel()
+	panel.LoadConfig(&session.UserConfig{Kimi: session.KimiSettings{PermissionMode: session.KimiPermissionAlwaysAsk}})
+	panel.visible = true
+	panel.cursor = int(SettingKimiPermissionMode)
+
+	panel.Update(tea.KeyMsg{Type: tea.KeyRight})
+	if got := panel.GetConfig().Kimi.PermissionMode; got != session.KimiPermissionAskWhenNeeded {
+		t.Fatalf("after right = %q, want ask-when-needed", got)
+	}
+	panel.Update(tea.KeyMsg{Type: tea.KeyRight})
+	if got := panel.GetConfig().Kimi.PermissionMode; got != session.KimiPermissionNeverAsk {
+		t.Fatalf("after right = %q, want never-ask", got)
+	}
+	panel.Update(tea.KeyMsg{Type: tea.KeyRight})
+	if got := panel.GetConfig().Kimi.PermissionMode; got != session.KimiPermissionAlwaysAsk {
+		t.Fatalf("after right = %q, want always-ask", got)
+	}
+}
+
+func TestSettingsPanel_KimiOptionsPreserveUnexposedConfig(t *testing.T) {
+	hooksEnabled := false
+	original := &session.UserConfig{Kimi: session.KimiSettings{
+		Command:        "/opt/kimi --custom",
+		ConfigDir:      "/tmp/kimi-home",
+		EnvFile:        "/tmp/kimi.env",
+		DefaultModel:   "configured-model",
+		PermissionMode: "ask-when-needed",
+		HooksEnabled:   &hooksEnabled,
+	}}
+	panel := NewSettingsPanel()
+	panel.originalConfig = original
+	panel.LoadConfig(original)
+
+	config := panel.GetConfig()
+	if config.Kimi.Command != original.Kimi.Command || config.Kimi.ConfigDir != original.Kimi.ConfigDir ||
+		config.Kimi.EnvFile != original.Kimi.EnvFile || config.Kimi.HooksEnabled == nil || *config.Kimi.HooksEnabled {
+		t.Fatalf("unexposed Kimi settings were not preserved: %+v", config.Kimi)
 	}
 }
 
@@ -360,6 +468,7 @@ func TestSettingsPanel_GetConfig_ToolMapping(t *testing.T) {
 		{"pi", "pi", "pi"},
 		{"copilot", "copilot", "copilot"},
 		{"crush", "crush", "crush"},
+		{"muse", "muse", "muse"},
 		{"cursor", "cursor", "cursor"},
 		{"hermes", "hermes", "hermes"},
 		{"none", "", ""},
@@ -712,6 +821,59 @@ func TestSettingsPanel_ThemeToggle(t *testing.T) {
 	}
 }
 
+// The embedded layout is bound to the terminal protocol main negotiated at
+// startup, so saving the checkbox stores the value for the next launch and
+// says so, instead of switching a dashboard that has no PTY router into a
+// layout it cannot honor.
+func TestSavedEmbeddedTerminalSettingWaitsForRestart(t *testing.T) {
+	home := NewHome()
+	home.embeddedLayout = false
+	home.sidebarDensity = session.DefaultSidebarDensity
+
+	enabled := true
+	home.applySavedLayoutSettings(session.UISettings{EmbeddedTerminal: &enabled, SidebarDensity: session.SidebarDensityFull})
+	if home.embeddedLayout {
+		t.Fatal("embedded layout switched on live without the startup router")
+	}
+	if home.err == nil || !strings.Contains(home.err.Error(), "restart") {
+		t.Fatalf("user was not told the layout applies at the next launch: %v", home.err)
+	}
+	if home.sidebarDensity != session.SidebarDensityFull {
+		t.Fatalf("sidebar density = %q, want live update to full", home.sidebarDensity)
+	}
+
+	// Saving the value the process already runs with is not a restart event.
+	home.clearError()
+	disabled := false
+	home.applySavedLayoutSettings(session.UISettings{EmbeddedTerminal: &disabled})
+	if home.err != nil {
+		t.Fatalf("unchanged layout raised a notice: %v", home.err)
+	}
+}
+
+func TestSettingsPanelEmbeddedTerminalDefaultsOffAndCanBeEnabled(t *testing.T) {
+	panel := NewSettingsPanel()
+	panel.LoadConfig(&session.UserConfig{})
+	if panel.embeddedLayout {
+		t.Fatal("settings panel should preserve the classic layout by default")
+	}
+
+	panel.visible = true
+	panel.cursor = int(SettingEmbeddedTerminal)
+	_, _, changed := panel.Update(tea.KeyMsg{Type: tea.KeySpace})
+	if !changed || !panel.embeddedLayout {
+		t.Fatal("embedded terminal checkbox did not toggle on")
+	}
+
+	cfg := panel.GetConfig()
+	if cfg.UI.EmbeddedTerminal == nil || !*cfg.UI.EmbeddedTerminal {
+		t.Fatal("settings panel did not persist explicit embedded_terminal=true")
+	}
+	if view := panel.View(); !containsString(view, "Embedded terminal") {
+		t.Fatal("settings panel does not render the embedded terminal checkbox")
+	}
+}
+
 func TestSettingsPanel_LoadConfig_Theme(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -1022,7 +1184,9 @@ func TestSettingsPanel_Tmux_GetConfigPreservesHiddenFields(t *testing.T) {
 
 func TestSettingsPanel_PreviewSettings_ViewContains(t *testing.T) {
 	panel := NewSettingsPanel()
-	panel.SetSize(80, 50)
+	// Tall enough for the PREVIEW section to sit inside the unscrolled
+	// window (the Claude "Default account" row, #2895, added a line above it).
+	panel.SetSize(80, 60)
 	panel.Show()
 
 	view := panel.View()
@@ -1061,12 +1225,74 @@ func TestSettingsPanel_ViewShowsUnboundMCPHotkeyHint(t *testing.T) {
 	setSettingsPanelHotkeyConfigForTest(t, "[hotkeys]\nmcp_manager = \"\"\n")
 
 	panel := NewSettingsPanel()
-	panel.SetSize(100, 80)
+	// Tall enough for the whole panel, including the Kimi section.
+	panel.SetSize(100, 110)
 	panel.Show()
 	panel.cursor = int(SettingMaintenanceEnabled)
 
 	view := panel.View()
 	if !containsString(view, "MCP Manager hotkey is unbound.") {
 		t.Fatalf("settings view should show unbound MCP key hint, got %q", view)
+	}
+}
+
+// TestSettingsPanel_AutoInstallRestartToggles pins the two auto-update
+// rows: they default on, load from config, toggle with Space and render
+// under UPDATES.
+func TestSettingsPanel_AutoInstallRestartToggles(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	session.ClearUserConfigCache()
+	t.Cleanup(session.ClearUserConfigCache)
+
+	panel := NewSettingsPanel()
+	if !panel.autoInstall || !panel.autoRestart {
+		t.Fatal("both toggles must default to on (nil == true in config)")
+	}
+	panel.cursor = int(SettingAutoInstall)
+	if !panel.toggleValue() || panel.autoInstall {
+		t.Fatal("Space on the auto-install row must turn it off")
+	}
+	panel.cursor = int(SettingAutoRestart)
+	if !panel.toggleValue() || panel.autoRestart {
+		t.Fatal("Space on the auto-restart row must turn it off")
+	}
+	panel.SetSize(100, 80)
+	panel.Show()
+	view := panel.View()
+	for _, want := range []string{"Install updates automatically", "Restart automatically after update", "Offer to install on startup"} {
+		if !containsString(view, want) {
+			t.Errorf("settings view missing %q", want)
+		}
+	}
+}
+
+// RemoteSession: sidebar_density is a layout setting that sizes every row
+// type through sidebarItemRenderHeightDensity; remote rows are measured at
+// min(2, density) and covered by TestEmbeddedRemoteRowMinimalDensityIsOneLineWithoutTool
+// and TestSyncViewportHoldsStillWithRemoteRowsInEmbeddedLayout.
+func TestSettingsPanelSidebarDensityRoundTrips(t *testing.T) {
+	panel := NewSettingsPanel()
+	panel.LoadConfig(&session.UserConfig{})
+	if got := sidebarDensityValues[panel.sidebarDensity]; got != session.DefaultSidebarDensity {
+		t.Fatalf("settings panel default sidebar density = %q, want %q", got, session.DefaultSidebarDensity)
+	}
+
+	panel.LoadConfig(&session.UserConfig{UI: session.UISettings{SidebarDensity: "minimal"}})
+	if got := sidebarDensityValues[panel.sidebarDensity]; got != session.SidebarDensityMinimal {
+		t.Fatalf("settings panel did not load sidebar_density=minimal, got %q", got)
+	}
+
+	panel.visible = true
+	panel.cursor = int(SettingSidebarDensity)
+	_, _, changed := panel.Update(tea.KeyMsg{Type: tea.KeySpace})
+	if !changed {
+		t.Fatal("space did not cycle the sidebar density radio group")
+	}
+	cfg := panel.GetConfig()
+	if cfg.UI.SidebarDensity != sidebarDensityValues[panel.sidebarDensity] {
+		t.Fatalf("settings panel persisted sidebar_density=%q, want %q", cfg.UI.SidebarDensity, sidebarDensityValues[panel.sidebarDensity])
+	}
+	if view := panel.View(); !containsString(view, "Sidebar density") {
+		t.Fatal("settings panel does not render the sidebar density radio group")
 	}
 }

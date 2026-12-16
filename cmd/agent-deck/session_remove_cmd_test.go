@@ -6,8 +6,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/session"
+	"github.com/asheshgoplani/agent-deck/internal/testutil"
 )
 
 // addTestSession adds a session under the isolated HOME and returns its id.
@@ -101,15 +103,20 @@ func TestSessionRemove_StoppedSessionSucceeds(t *testing.T) {
 	}
 }
 
-// TestSessionRemove_RunningWithoutForce_Rejected enforces the safety gate.
+// TestSessionRemove_RunningWithoutForce_Rejected enforces the safety gate on
+// a session whose process is alive. (A row that only stores 'running' with no
+// process is removable: see TestRemove_StaleActiveRowNeedsNoForce.)
 func TestSessionRemove_RunningWithoutForce_Rejected(t *testing.T) {
 	if testing.Short() {
 		t.Skip("subprocess CLI test skipped in short mode")
 	}
+	testutil.RequireTmux(t) // starts a real session pane
 	home := t.TempDir()
-	workPath := filepath.Join(home, "proj")
-	id := addTestSession(t, home, workPath, "remove-running")
-	forceSetStatus(t, home, id, session.StatusRunning)
+	id := addOpenTestSession(t, home, "remove-running")
+	if stdout, stderr, code := runAgentDeck(t, home, "session", "start", id); code != 0 {
+		t.Fatalf("session start: exit %d\n%s\n%s", code, stdout, stderr)
+	}
+	t.Cleanup(func() { _, _, _ = runAgentDeck(t, home, "session", "stop", id) })
 
 	stdout, stderr, code := runAgentDeck(t, home, "session", "remove", id, "--json")
 	if code == 0 {
@@ -118,6 +125,36 @@ func TestSessionRemove_RunningWithoutForce_Rejected(t *testing.T) {
 	listJSON := readSessionsJSON(t, home)
 	if !strings.Contains(listJSON, id) {
 		t.Errorf("running session was removed without --force; list:\n%s", listJSON)
+	}
+}
+
+// TestSessionRemove_StaleStoppedStatusLivePane_RefusedWithoutForce: the stored
+// status says stopped but the pane is alive (another process started it). The
+// guard must read the live status, as `list` does, and refuse without --force.
+func TestSessionRemove_StaleStoppedStatusLivePane_RefusedWithoutForce(t *testing.T) {
+	if testing.Short() {
+		t.Skip("subprocess CLI test skipped in short mode")
+	}
+	testutil.RequireTmux(t) // starts a real session pane
+	home := t.TempDir()
+	id := addOpenTestSession(t, home, "remove-stale-stopped")
+	if stdout, stderr, code := runAgentDeck(t, home, "session", "start", id); code != 0 {
+		t.Fatalf("session start: exit %d\n%s\n%s", code, stdout, stderr)
+	}
+	t.Cleanup(func() { _, _, _ = runAgentDeck(t, home, "session", "stop", id) })
+	forceSetStatus(t, home, id, session.StatusStopped)
+
+	for _, args := range [][]string{
+		{"session", "remove", id, "--json"},
+		{"remove", id, "--json"},
+	} {
+		stdout, stderr, code := runAgentDeck(t, home, args...)
+		if code == 0 {
+			t.Fatalf("%v: stale stopped row with a live pane was removed without --force; stdout=%s stderr=%s", args, stdout, stderr)
+		}
+	}
+	if listJSON := readSessionsJSON(t, home); !strings.Contains(listJSON, id) {
+		t.Errorf("live session was removed despite refusal; list:\n%s", listJSON)
 	}
 }
 
@@ -149,7 +186,7 @@ func TestSessionRemove_AllErrored_RemovesOnlyErrored(t *testing.T) {
 	}
 	home := t.TempDir()
 	errID := addTestSession(t, home, filepath.Join(home, "err-proj"), "err-one")
-	forceSetStatus(t, home, errID, session.StatusError)
+	forceSetStartedStatus(t, home, errID, session.StatusError, time.Now().Add(-time.Hour))
 	stoppedID := addTestSession(t, home, filepath.Join(home, "stop-proj"), "stopped-one")
 	forceSetStatus(t, home, stoppedID, session.StatusStopped)
 	idleID := addTestSession(t, home, filepath.Join(home, "idle-proj"), "idle-one")
@@ -189,8 +226,8 @@ func TestSessionRemove_AllErrored_SkipsPinned(t *testing.T) {
 	if _, stderr, code := runAgentDeck(t, home, "session", "set", pinnedID, "pin", "top"); code != 0 {
 		t.Fatalf("set pin failed: %s", stderr)
 	}
-	forceSetStatus(t, home, pinnedID, session.StatusError)
-	forceSetStatus(t, home, plainID, session.StatusError)
+	forceSetStartedStatus(t, home, pinnedID, session.StatusError, time.Now().Add(-time.Hour))
+	forceSetStartedStatus(t, home, plainID, session.StatusError, time.Now().Add(-time.Hour))
 
 	stdout, stderr, code := runAgentDeck(t, home, "session", "remove", "--all-errored", "--json")
 	if code != 0 {
@@ -215,7 +252,7 @@ func TestSessionRemove_AllErrored_ForceIncludesPinned(t *testing.T) {
 	if _, stderr, code := runAgentDeck(t, home, "session", "set", pinnedID, "pin", "top"); code != 0 {
 		t.Fatalf("set pin failed: %s", stderr)
 	}
-	forceSetStatus(t, home, pinnedID, session.StatusError)
+	forceSetStartedStatus(t, home, pinnedID, session.StatusError, time.Now().Add(-time.Hour))
 
 	stdout, stderr, code := runAgentDeck(t, home, "session", "remove", "--all-errored", "--force", "--json")
 	if code != 0 {
@@ -262,4 +299,85 @@ func TestSessionRemove_NotFound_Exit2(t *testing.T) {
 	if code != 2 {
 		t.Fatalf("expected exit 2 for not-found, got %d", code)
 	}
+}
+
+// TestSessionRemove_RecordsRecentlyDeleted: a delete through the CLI must leave
+// the same recently-deleted row the TUI's own delete leaves. A remote deck
+// deletes exclusively through the CLI ('X' is `session remove`, the delete key
+// is `remove --force`), so without this every session deleted on a remote was
+// missing from the recent list the new-session dialog offers for re-creation.
+func TestSessionRemove_RecordsRecentlyDeleted(t *testing.T) {
+	if testing.Short() {
+		t.Skip("subprocess CLI test skipped in short mode")
+	}
+	home := t.TempDir()
+	workPath := filepath.Join(home, "proj")
+	id := addTestSession(t, home, workPath, "remove-records-recent")
+	forceSetStatus(t, home, id, session.StatusStopped)
+
+	if _, stderr, code := runAgentDeck(t, home, "session", "remove", id, "--json"); code != 0 {
+		t.Fatalf("session remove failed (exit %d)\nstderr: %s", code, stderr)
+	}
+
+	t.Setenv("HOME", home)
+	t.Setenv("AGENTDECK_PROFILE", "ch_support_test")
+	storage, err := session.NewStorageWithProfile("")
+	if err != nil {
+		t.Fatalf("open storage: %v", err)
+	}
+	defer func() { _ = storage.Close() }()
+
+	recents, err := storage.LoadRecentSessions()
+	if err != nil {
+		t.Fatalf("load recent sessions: %v", err)
+	}
+	for _, r := range recents {
+		if r.Title != "remove-records-recent" {
+			continue
+		}
+		if r.ProjectPath != workPath {
+			t.Errorf("recent row project path = %q, want %q", r.ProjectPath, workPath)
+		}
+		if r.DeletedAt.IsZero() {
+			t.Error("recent row has no deleted_at: the TUI orders the list by it")
+		}
+		return
+	}
+	t.Fatalf("removed session is not in the recently-deleted list: %+v", recents)
+}
+
+// TestRemove_RecordsRecentlyDeleted covers the other delete entry point: the
+// top-level `remove`, which is what a remote deck's delete key runs
+// (`remove <id> --force`). Both paths must leave the same recent row.
+func TestRemove_RecordsRecentlyDeleted(t *testing.T) {
+	if testing.Short() {
+		t.Skip("subprocess CLI test skipped in short mode")
+	}
+	home := t.TempDir()
+	workPath := filepath.Join(home, "proj")
+	id := addTestSession(t, home, workPath, "remove-records-top")
+	forceSetStatus(t, home, id, session.StatusStopped)
+
+	if _, stderr, code := runAgentDeck(t, home, "remove", id); code != 0 {
+		t.Fatalf("remove failed (exit %d)\nstderr: %s", code, stderr)
+	}
+
+	t.Setenv("HOME", home)
+	t.Setenv("AGENTDECK_PROFILE", "ch_support_test")
+	storage, err := session.NewStorageWithProfile("")
+	if err != nil {
+		t.Fatalf("open storage: %v", err)
+	}
+	defer func() { _ = storage.Close() }()
+
+	recents, err := storage.LoadRecentSessions()
+	if err != nil {
+		t.Fatalf("load recent sessions: %v", err)
+	}
+	for _, r := range recents {
+		if r.Title == "remove-records-top" {
+			return
+		}
+	}
+	t.Fatalf("session removed with `remove` is not in the recently-deleted list: %+v", recents)
 }

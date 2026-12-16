@@ -59,7 +59,7 @@ func TestParity_WebActionMatchesDirectMutator(t *testing.T) {
 				_ = json.NewDecoder(w.Body).Decode(&resp)
 
 				// Direct mutator path.
-				_, err := directFx.store.CreateSession("parity-create", "claude", "/srv/parity", "work", "", "")
+				_, err := directFx.store.CreateSession("parity-create", "claude", "/srv/parity", "work", "", "", "")
 				if err != nil {
 					t.Fatalf("direct CreateSession: %v", err)
 				}
@@ -69,8 +69,8 @@ func TestParity_WebActionMatchesDirectMutator(t *testing.T) {
 		{
 			name: "stop_session",
 			fire: func(t *testing.T, webFx, directFx *parityFixture) string {
-				_, _ = webFx.store.CreateSession("seed", "claude", "/srv/seed", "work", "", "")
-				_, _ = directFx.store.CreateSession("seed", "claude", "/srv/seed", "work", "", "")
+				_, _ = webFx.store.CreateSession("seed", "claude", "/srv/seed", "work", "", "", "")
+				_, _ = directFx.store.CreateSession("seed", "claude", "/srv/seed", "work", "", "", "")
 				// Both stores generated the same id deterministically (sess-005).
 				const id = "sess-005"
 
@@ -90,8 +90,8 @@ func TestParity_WebActionMatchesDirectMutator(t *testing.T) {
 		{
 			name: "start_session",
 			fire: func(t *testing.T, webFx, directFx *parityFixture) string {
-				_, _ = webFx.store.CreateSession("seed", "claude", "/srv/seed", "work", "", "")
-				_, _ = directFx.store.CreateSession("seed", "claude", "/srv/seed", "work", "", "")
+				_, _ = webFx.store.CreateSession("seed", "claude", "/srv/seed", "work", "", "", "")
+				_, _ = directFx.store.CreateSession("seed", "claude", "/srv/seed", "work", "", "", "")
 				const id = "sess-005"
 
 				req := httptest.NewRequest(http.MethodPost, "/api/sessions/"+id+"/start", nil)
@@ -109,8 +109,8 @@ func TestParity_WebActionMatchesDirectMutator(t *testing.T) {
 		{
 			name: "delete_session",
 			fire: func(t *testing.T, webFx, directFx *parityFixture) string {
-				_, _ = webFx.store.CreateSession("seed", "claude", "/srv/seed", "work", "", "")
-				_, _ = directFx.store.CreateSession("seed", "claude", "/srv/seed", "work", "", "")
+				_, _ = webFx.store.CreateSession("seed", "claude", "/srv/seed", "work", "", "", "")
+				_, _ = directFx.store.CreateSession("seed", "claude", "/srv/seed", "work", "", "", "")
 				const id = "sess-005"
 
 				req := httptest.NewRequest(http.MethodDelete, "/api/sessions/"+id, nil)
@@ -158,17 +158,42 @@ func TestParity_WebActionMatchesDirectMutator(t *testing.T) {
 				if w.Code != http.StatusOK {
 					t.Fatalf("web PATCH /api/groups/work: status=%d body=%s", w.Code, w.Body.String())
 				}
-				if err := directFx.store.RenameGroup("work", "home"); err != nil {
+				if _, err := directFx.store.RenameGroup("work", "home"); err != nil {
 					t.Fatalf("direct RenameGroup: %v", err)
 				}
 				return "group:work"
 			},
 		},
 		{
+			name: "move_session",
+			fire: func(t *testing.T, webFx, directFx *parityFixture) string {
+				const id = "sess-002"
+				body, _ := json.Marshal(map[string]string{"groupPath": "review"})
+				req := httptest.NewRequest(http.MethodPost, "/api/sessions/"+id+"/move", bytes.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				w := httptest.NewRecorder()
+				webFx.server.handleSessionByAction(w, req)
+				if w.Code != http.StatusOK {
+					t.Fatalf("web move: status=%d body=%s", w.Code, w.Body.String())
+				}
+				if _, _, err := directFx.store.MoveSessionToGroup(id, "review"); err != nil {
+					t.Fatalf("direct MoveSessionToGroup: %v", err)
+				}
+				snap, err := webFx.store.LoadMenuSnapshot()
+				if err != nil {
+					t.Fatalf("web snapshot: %v", err)
+				}
+				if got := findSessionByID(snap, id); got == nil || got.GroupPath != "review" {
+					t.Fatalf("web move: session not in review group: %+v", got)
+				}
+				return id
+			},
+		},
+		{
 			name: "archive_session",
 			fire: func(t *testing.T, webFx, directFx *parityFixture) string {
-				_, _ = webFx.store.CreateSession("seed", "claude", "/srv/seed", "work", "", "")
-				_, _ = directFx.store.CreateSession("seed", "claude", "/srv/seed", "work", "", "")
+				_, _ = webFx.store.CreateSession("seed", "claude", "/srv/seed", "work", "", "", "")
+				_, _ = directFx.store.CreateSession("seed", "claude", "/srv/seed", "work", "", "", "")
 				const id = "sess-005"
 
 				req := httptest.NewRequest(http.MethodPost, "/api/sessions/"+id+"/archive", nil)
@@ -186,8 +211,8 @@ func TestParity_WebActionMatchesDirectMutator(t *testing.T) {
 		{
 			name: "unarchive_session",
 			fire: func(t *testing.T, webFx, directFx *parityFixture) string {
-				_, _ = webFx.store.CreateSession("seed", "claude", "/srv/seed", "work", "", "")
-				_, _ = directFx.store.CreateSession("seed", "claude", "/srv/seed", "work", "", "")
+				_, _ = webFx.store.CreateSession("seed", "claude", "/srv/seed", "work", "", "", "")
+				_, _ = directFx.store.CreateSession("seed", "claude", "/srv/seed", "work", "", "", "")
 				const id = "sess-005"
 				_ = webFx.store.ArchiveSession(id)
 				_ = directFx.store.ArchiveSession(id)
@@ -331,7 +356,7 @@ func TestParity_WebActionMatchesDirectMutator(t *testing.T) {
 func TestParity_TUIChangeVisibleViaWebAPI(t *testing.T) {
 	t.Parallel()
 	fx := newParityFixture()
-	_, _ = fx.store.CreateSession("ts", "claude", "/srv/ts", "work", "", "")
+	_, _ = fx.store.CreateSession("ts", "claude", "/srv/ts", "work", "", "", "")
 	const id = "sess-005"
 
 	// "TUI" path: mutate the store directly.
@@ -488,7 +513,7 @@ func (s *parityStore) LoadArchivedMenuSnapshot() (*MenuSnapshot, error) {
 
 // SessionMutator implementation.
 
-func (s *parityStore) CreateSession(title, tool, projectPath, groupPath, modelID, reasoningEffort string) (string, error) {
+func (s *parityStore) CreateSession(title, tool, projectPath, groupPath, modelID, reasoningEffort, kimiPermissionMode string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	id := nextDeterministicID(&s.nextID)
@@ -620,15 +645,57 @@ func (s *parityStore) CreateGroup(name, parentPath string) (string, error) {
 	return path, nil
 }
 
-func (s *parityStore) RenameGroup(groupPath, newName string) error {
+func (s *parityStore) RenameGroup(groupPath, newName string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	g, ok := s.groups[groupPath]
 	if !ok {
-		return errNotFound(groupPath)
+		return "", errNotFound(groupPath)
 	}
 	g.Name = newName
+	return groupPath, nil
+}
+
+func (s *parityStore) SetGroupExpanded(groupPath string, expanded bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	g, ok := s.groups[groupPath]
+	if !ok {
+		return ErrGroupNotFound
+	}
+	g.Expanded = expanded
 	return nil
+}
+
+// MoveSessionToGroup mirrors session.GroupTree.ResolveMoveTargetGroup on the
+// in-memory store: "" or "root" is the default group, then an exact match, a
+// case-insensitive match, and otherwise a new group.
+func (s *parityStore) MoveSessionToGroup(id, groupPath string) (string, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sess, ok := s.sessions[id]
+	if !ok {
+		return "", false, ErrSessionNotFound
+	}
+	target := groupPath
+	switch {
+	case target == "" || target == "root":
+		target = session.DefaultGroupPath
+	case s.groups[target] != nil:
+	default:
+		matched := false
+		for path := range s.groups {
+			if strings.EqualFold(path, target) {
+				target, matched = path, true
+				break
+			}
+		}
+		if !matched {
+			s.groups[target] = &MenuGroup{Name: target, Path: target, Order: len(s.groups)}
+		}
+	}
+	sess.GroupPath = target
+	return target, false, nil
 }
 
 // FinishWorktree is stubbed for parity tests; the worktree finish action

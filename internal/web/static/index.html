@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="theme-color" content="#1a1b26" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
@@ -11,6 +11,8 @@
     <link rel="icon" href="/static/icons/logo.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="/static/icons/logo.svg" />
     <title>Agent Deck</title>
+    <!-- [web] phone_view, filled in by handleIndex so a phone knows it at first paint. -->
+    <meta name="agentdeck-phone-view" content="{{PHONE_VIEW}}" />
 
     <!-- 1. Theme init (synchronous, prevents flash of wrong theme).
          This script drives the @variant dark (&:where(.dark, .dark *))

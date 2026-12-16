@@ -198,6 +198,40 @@ func TestJumpModeRenderDoesNotSpendHintOnDivider(t *testing.T) {
 	}
 }
 
+func TestJumpHintKeepsNamesIntactAtEachWidth(t *testing.T) {
+	h := NewHome()
+	for _, width := range []int{80, 120, 200} {
+		for _, hint := range []string{"f", "sa"} {
+			line := "1·▾ alpha (2)"
+			got := stripAnsi(h.overlayJumpHint(line, hint, ""))
+			if !strings.HasPrefix(got, hint) || !strings.Contains(got, "alpha (2)") || cellWidth(got) != cellWidth(line) {
+				t.Errorf("%d columns, hint %q: corrupted row %q", width, hint, got)
+			}
+		}
+	}
+}
+
+func TestThreeLetterJumpHintVisible(t *testing.T) {
+	h := NewHome()
+	h.width = 80
+	line := "  ▾ alpha (2)"
+	hint := ""
+	for _, candidate := range generateJumpHints(200) {
+		if len(candidate) == 3 {
+			hint = candidate
+			break
+		}
+	}
+	if hint == "" {
+		t.Fatal("200 selectable rows produced no three-letter hint")
+	}
+	got := stripAnsi(h.overlayJumpHint(line, hint, ""))
+	if !strings.Contains(got, hint) || !strings.Contains(got, "alpha (2)") || cellWidth(got) > h.width {
+		t.Fatalf("three-letter hint missing or row damaged: %q", got)
+	}
+	t.Logf("three-letter hint frame: %q", got)
+}
+
 func TestJumpKeyDoesNotSpendHintOnDivider(t *testing.T) {
 	home := NewHome()
 	home.width = 120
@@ -246,41 +280,6 @@ func TestReplaceVisibleRange(t *testing.T) {
 					tt.input, tt.start, tt.n, tt.replacement, got, tt.want)
 			}
 		})
-	}
-}
-
-func TestFindNameOffset(t *testing.T) {
-	tests := []struct {
-		name   string
-		line   string
-		target string
-		want   int
-	}{
-		{"plain", "├─ ○ myapp claude", "myapp", 5},
-		{"with ansi", "\x1b[31m├─\x1b[0m ○ hello world", "hello", 5},
-		{"group", "1·▾ conductor (1)", "conductor", 4},
-		{"not found", "some text", "missing", 0},
-		{"empty name", "some text", "", 0},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := findNameOffset(tt.line, tt.target)
-			if got != tt.want {
-				t.Errorf("findNameOffset(%q, %q) = %d, want %d", tt.line, tt.target, got, tt.want)
-			}
-		})
-	}
-}
-
-func TestJumpItemName_Window(t *testing.T) {
-	item := session.Item{
-		Type:       session.ItemTypeWindow,
-		WindowName: "build-logs",
-	}
-
-	if got := jumpItemName(item); got != "build-logs" {
-		t.Fatalf("jumpItemName(window) = %q, want %q", got, "build-logs")
 	}
 }
 

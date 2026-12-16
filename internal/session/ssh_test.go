@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/asheshgoplani/agent-deck/internal/termtext"
 )
 
 func TestSSHRunnerBuildRemoteCommand_QuotesAllDynamicArgs(t *testing.T) {
@@ -19,6 +22,41 @@ func TestSSHRunnerBuildRemoteCommand_QuotesAllDynamicArgs(t *testing.T) {
 	want := "'/opt/agent deck/bin/agent-deck' -p 'work profile' 'rename' 'abc123' 'new title; rm -rf /' 'quote'\\''s here'"
 	if got != want {
 		t.Fatalf("buildRemoteCommand mismatch\nwant: %s\ngot:  %s", want, got)
+	}
+}
+
+// TestBuildRemoteCommand_OmitsProfileFlagOnlyForDefault pins the sentinel
+// buildRemoteCommand checks (empty or "default") against what
+// RemoteConfig.GetProfile() actually produces when unset (#2331
+// investigation: raised as a possible cause of a remote's status probe
+// hitting the wrong profile — checked and it is not; this guards the two
+// values staying in sync so a future change to GetProfile's default can't
+// silently reopen that question).
+func TestBuildRemoteCommand_OmitsProfileFlagOnlyForDefault(t *testing.T) {
+	unset := RemoteConfig{Host: "agentbox"}
+	if got := unset.GetProfile(); got != "default" {
+		t.Fatalf("GetProfile() on an unset profile = %q, want %q", got, "default")
+	}
+
+	tests := []struct {
+		profile   string
+		wantsFlag bool
+	}{
+		{"", false},
+		{"default", false},
+		{unset.GetProfile(), false}, // pins the two sentinels to the same value
+		{"work", true},
+		{"ashesh-buddii", true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.profile, func(t *testing.T) {
+			runner := &SSHRunner{AgentDeckPath: "agent-deck", Profile: tc.profile}
+			got := runner.buildRemoteCommand("list", "--json")
+			hasFlag := strings.Contains(got, "-p ")
+			if hasFlag != tc.wantsFlag {
+				t.Fatalf("buildRemoteCommand(%q) = %q, -p present=%v, want %v", tc.profile, got, hasFlag, tc.wantsFlag)
+			}
+		})
 	}
 }
 
@@ -104,6 +142,9 @@ func TestSSHRunnerCreateSession_CleansOrphanOnStartFailure(t *testing.T) {
 	var calls [][]string
 	runner := &SSHRunner{
 		runFn: func(ctx context.Context, args ...string) ([]byte, error) {
+			if reflect.DeepEqual(args, []string{"add", "--capabilities", "--json"}) {
+				return json.Marshal(creationTestCatalog())
+			}
 			calls = append(calls, append([]string(nil), args...))
 			switch {
 			case len(args) > 0 && args[0] == "add":
@@ -140,6 +181,9 @@ func TestSSHRunnerCreateSession_NoCleanupOnSuccess(t *testing.T) {
 	var calls [][]string
 	runner := &SSHRunner{
 		runFn: func(ctx context.Context, args ...string) ([]byte, error) {
+			if reflect.DeepEqual(args, []string{"add", "--capabilities", "--json"}) {
+				return json.Marshal(creationTestCatalog())
+			}
 			calls = append(calls, append([]string(nil), args...))
 			switch {
 			case len(args) > 0 && args[0] == "add":
@@ -327,6 +371,9 @@ func TestSSHRunnerCreateSessionWithOptions_UsesDialogValues(t *testing.T) {
 	var calls [][]string
 	runner := &SSHRunner{
 		runFn: func(ctx context.Context, args ...string) ([]byte, error) {
+			if reflect.DeepEqual(args, []string{"add", "--capabilities", "--json"}) {
+				return json.Marshal(creationTestCatalog())
+			}
 			calls = append(calls, append([]string(nil), args...))
 			switch {
 			case len(args) > 0 && args[0] == "add":
@@ -370,19 +417,45 @@ func TestSSHRunnerCreateSessionWithOptions_UsesDialogValues(t *testing.T) {
 func TestSSHRunnerCreateSessionWithOptions_QueuedStartIsNotAttachable(t *testing.T) {
 	runner := &SSHRunner{
 		runFn: func(ctx context.Context, args ...string) ([]byte, error) {
+			if reflect.DeepEqual(args, []string{"add", "--capabilities", "--json"}) {
+				return json.Marshal(creationTestCatalog())
+			}
 			switch {
 			case len(args) > 0 && args[0] == "add":
 				return []byte(`{"id":"queued-abc","title":"queued-title"}`), nil
 			case len(args) >= 2 && args[0] == "session" && args[1] == "start":
-				return []byte(`{"success":true,"id":"queued-abc","title":"queued-title","status":"queued"}`), nil
+				return []byte(`{"success":true,"id":"queued-abc","title":"queued-title","status":"queued","group":"misc"}`), nil
 			}
 			return nil, errors.New("unexpected runner call")
 		},
 	}
 
 	_, err := runner.CreateSessionWithOptions(context.Background(), RemoteAddOptions{Tool: "claude"})
-	if err == nil || !strings.Contains(err.Error(), "queued") {
-		t.Fatalf("CreateSessionWithOptions error = %v, want queued error", err)
+	var queued *RemoteSessionQueuedError
+	if !errors.As(err, &queued) || queued.Group != "misc" {
+		t.Fatalf("CreateSessionWithOptions error = %#v, want queued error for misc", err)
+	}
+}
+
+// The launch path (a startup query) gets queued straight from `launch --json`
+// and must keep the id, title and group for the queued row (#3274).
+func TestSSHRunnerCreateSessionWithOptions_QueuedLaunchKeepsGroup(t *testing.T) {
+	runner := &SSHRunner{
+		runFn: func(ctx context.Context, args ...string) ([]byte, error) {
+			if reflect.DeepEqual(args, []string{"add", "--capabilities", "--json"}) {
+				return json.Marshal(creationTestCatalog())
+			}
+			if len(args) > 0 && args[0] == "launch" {
+				return []byte(`{"success":true,"id":"queued-abc","title":"queued-title","status":"queued","group":"misc","max_concurrent":1}`), nil
+			}
+			return nil, errors.New("unexpected runner call")
+		},
+	}
+
+	_, err := runner.CreateSessionWithOptions(context.Background(), RemoteAddOptions{Tool: "claude", StartQuery: "hi"})
+	var queued *RemoteSessionQueuedError
+	if !errors.As(err, &queued) || queued.ID != "queued-abc" || queued.Title != "queued-title" || queued.Group != "misc" {
+		t.Fatalf("CreateSessionWithOptions error = %#v, want queued error for queued-abc in misc", err)
 	}
 }
 
@@ -875,16 +948,142 @@ func TestRemoteStartArgs_NoWaitAndFallback(t *testing.T) {
 func TestSSHRunnerChannelArgs_AddServerAlive(t *testing.T) {
 	r := &SSHRunner{Host: "user@host"}
 	args := strings.Join(r.sshChannelArgs("cmd"), " ")
-	if !strings.Contains(args, "-o ServerAliveInterval=15 -o ServerAliveCountMax=3 user@host cmd") {
+	if !strings.Contains(args, "-o ServerAliveInterval=15 -o ServerAliveCountMax=3 -- user@host cmd") {
 		t.Fatalf("channel args = %q", args)
 	}
+	// One-shot execs carry the same keepalives (2026-10 orphaned remote
+	// lists): a poller may kill the CLI, leaving nothing else to bound ssh.
 	base := strings.Join(r.sshBaseArgs("cmd"), " ")
-	if strings.Contains(base, "ServerAlive") {
-		t.Fatalf("exec args must stay unchanged, got %q", base)
+	if !strings.Contains(base, "-o ServerAliveInterval=15 -o ServerAliveCountMax=3 -- user@host cmd") {
+		t.Fatalf("exec args = %q", base)
 	}
-	for _, opt := range []string{"ControlMaster=auto", "BatchMode=yes", "ConnectTimeout=10"} {
+	for _, opt := range []string{"ControlMaster=auto", "BatchMode=yes", "ConnectTimeout=5"} {
 		if !strings.Contains(args, opt) {
 			t.Fatalf("channel args must keep %s, got %q", opt, args)
 		}
+	}
+}
+
+// Review P2-8: the remote sessions feed carries `list --json`'s
+// substate_detail (the codex usage-limit retry time) so it reaches the
+// controller; an older remote that omits the key decodes to "".
+func TestParseRemoteSessions_SubstateDetail(t *testing.T) {
+	sessions, err := parseRemoteSessions([]byte(`[
+	  {"id":"a","status":"error","substate":"usage-limit","substate_detail":"try again at Oct 10th, 2026 8:03 AM"},
+	  {"id":"b","status":"waiting","substate":"idle-at-empty-prompt"}
+	]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sessions) != 2 {
+		t.Fatalf("sessions = %d, want 2", len(sessions))
+	}
+	if sessions[0].SubstateDetail != "try again at Oct 10th, 2026 8:03 AM" {
+		t.Fatalf("substate_detail = %q", sessions[0].SubstateDetail)
+	}
+	if sessions[1].SubstateDetail != "" {
+		t.Fatalf("missing key must decode to empty, got %q", sessions[1].SubstateDetail)
+	}
+}
+
+// TestSSHRunnerRemoveSession_UsesSessionRemove pins the verbs behind the
+// registry-only remove. `session remove` applies the remote's stopped/error
+// gate and leaves the process alone; a bare `remove` kills the session and
+// deletes the row unconditionally, so swapping the two would turn the TUI's
+// 'X' into a destructive 'd'.
+func TestSSHRunnerRemoveSession_UsesSessionRemove(t *testing.T) {
+	var calls [][]string
+	runner := &SSHRunner{
+		runFn: func(_ context.Context, args ...string) ([]byte, error) {
+			calls = append(calls, append([]string(nil), args...))
+			return nil, nil
+		},
+	}
+
+	if err := runner.RemoveSession(context.Background(), "abc-123"); err != nil {
+		t.Fatalf("RemoveSession: %v", err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("expected exactly one remote command, got %v", calls)
+	}
+	want := []string{"session", "remove", "abc-123"}
+	if !reflect.DeepEqual(calls[0], want) {
+		t.Fatalf("argv = %v, want %v (a bare 'remove' kills the session instead of dropping its row)", calls[0], want)
+	}
+}
+
+// TestBuildRemoteCommandMarksRecallReads: the relay marks a forwarded recall
+// timeline/follow so the box applies its own [recall] enabled; other commands
+// carry no mark.
+func TestBuildRemoteCommandMarksRecallReads(t *testing.T) {
+	r := &SSHRunner{AgentDeckPath: "agent-deck"}
+	for _, args := range [][]string{{"recall", "timeline", "--json", "x"}, {"recall", "follow", "x"}} {
+		if got := r.buildRemoteCommand(args...); !strings.HasPrefix(got, "env "+RemoteServedEnv+"=1 ") {
+			t.Fatalf("%v: want the relay mark, got %q", args, got)
+		}
+	}
+	for _, args := range [][]string{{"recall", "search", "x"}, {"list", "--json"}} {
+		if got := r.buildRemoteCommand(args...); strings.Contains(got, RemoteServedEnv) {
+			t.Fatalf("%v: unexpected relay mark in %q", args, got)
+		}
+	}
+}
+
+// A queued-create answer comes from the remote, which may be compromised: the
+// group it names is shown in the TUI notice and the queued row, so it must be
+// cleaned like the title (parse first, then clean; see remote_safe.go). Each
+// path that builds RemoteSessionQueuedError is covered: queued from `launch`,
+// queued from `session start` with its own group, and queued from `session
+// start` falling back to the group `add` answered.
+func TestSSHRunnerCreateSessionWithOptions_QueuedGroupIsCleaned(t *testing.T) {
+	const dirty = `"misc\u001b]52;c;aGk=\u0007\u001b[2J\u009b31m‮"`
+	for _, tc := range []struct {
+		name  string
+		opts  RemoteAddOptions
+		add   string
+		start string
+	}{
+		{
+			name: "launch",
+			opts: RemoteAddOptions{Tool: "claude", StartQuery: "hi"},
+			add:  `{"id":"queued-abc","title":"t","status":"queued","group":` + dirty + `}`,
+		},
+		{
+			name:  "start group",
+			opts:  RemoteAddOptions{Tool: "claude"},
+			add:   `{"id":"queued-abc","title":"t","group":"plain"}`,
+			start: `{"success":true,"id":"queued-abc","status":"queued","group":` + dirty + `}`,
+		},
+		{
+			name:  "add group fallback",
+			opts:  RemoteAddOptions{Tool: "claude"},
+			add:   `{"id":"queued-abc","title":"t","group":` + dirty + `}`,
+			start: `{"success":true,"id":"queued-abc","status":"queued"}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &SSHRunner{
+				runFn: func(ctx context.Context, args ...string) ([]byte, error) {
+					if reflect.DeepEqual(args, []string{"add", "--capabilities", "--json"}) {
+						return json.Marshal(creationTestCatalog())
+					}
+					switch {
+					case len(args) > 0 && (args[0] == "add" || args[0] == "launch"):
+						return []byte(tc.add), nil
+					case len(args) >= 2 && args[0] == "session" && args[1] == "start":
+						return []byte(tc.start), nil
+					}
+					return nil, errors.New("unexpected runner call")
+				},
+			}
+			_, err := runner.CreateSessionWithOptions(context.Background(), tc.opts)
+			var queued *RemoteSessionQueuedError
+			if !errors.As(err, &queued) {
+				t.Fatalf("CreateSessionWithOptions error = %#v, want a queued error", err)
+			}
+			if !termtext.Safe(queued.Group) || !strings.HasPrefix(queued.Group, "misc") {
+				t.Fatalf("queued group = %q, want it cleaned of control, C1 and bidi characters", queued.Group)
+			}
+		})
 	}
 }

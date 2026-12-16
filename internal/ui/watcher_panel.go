@@ -193,13 +193,7 @@ func (wp *WatcherPanel) View() string {
 		return ""
 	}
 
-	dialogWidth := 60
-	if wp.width > 0 && wp.width < dialogWidth+10 {
-		dialogWidth = wp.width - 4
-		if dialogWidth < 30 {
-			dialogWidth = 30
-		}
-	}
+	dialogWidth := wp.dialogWidth()
 
 	titleStyle := lipgloss.NewStyle().
 		Bold(true).
@@ -212,20 +206,39 @@ func (wp *WatcherPanel) View() string {
 		Width(dialogWidth)
 
 	if wp.detailMode {
-		return wp.renderDetail(dialogWidth, titleStyle, borderStyle)
+		return centerInScreen(wp.renderDetail(dialogWidth, titleStyle, borderStyle), wp.width, wp.height)
 	}
-	return wp.renderList(dialogWidth, titleStyle, borderStyle)
+	return centerInScreen(wp.renderList(dialogWidth, titleStyle, borderStyle), wp.width, wp.height)
+}
+
+// watcherPanelBaseWidth is the watcher panel's .Width() up to 80 columns.
+const watcherPanelBaseWidth = 60
+
+// dialogWidth is the watcher panel's .Width(): watcherPanelBaseWidth up to
+// 80 columns, growing on a wider terminal (scaledDialogWidth) so watcher
+// names (cut at dialogWidth-30 cells) and event columns use the extra
+// width, and shrunk on a narrow one.
+func (wp *WatcherPanel) dialogWidth() int {
+	dialogWidth := scaledDialogWidth(watcherPanelBaseWidth, dialogMaxWidth, wp.width)
+	if wp.width > 0 && wp.width < dialogWidth+10 {
+		dialogWidth = wp.width - 4
+		if dialogWidth < 30 {
+			dialogWidth = 30
+		}
+	}
+	return dialogWidth
 }
 
 // renderList renders the list view of all watchers.
 func (wp *WatcherPanel) renderList(dialogWidth int, titleStyle, borderStyle lipgloss.Style) string {
 	var sb strings.Builder
+	rule := strings.Repeat("─", dialogWidth-2) // One padding cell on each side.
 
 	// Title
 	title := titleStyle.Render("WATCHERS")
 	sb.WriteString(title)
 	sb.WriteString("\n")
-	sb.WriteString(strings.Repeat("─", dialogWidth))
+	sb.WriteString(rule)
 	sb.WriteString("\n")
 
 	if len(wp.watchers) == 0 {
@@ -259,7 +272,7 @@ func (wp *WatcherPanel) renderList(dialogWidth int, titleStyle, borderStyle lipg
 		}
 	}
 
-	sb.WriteString(strings.Repeat("─", dialogWidth))
+	sb.WriteString(rule)
 	sb.WriteString("\n")
 
 	footerStyle := lipgloss.NewStyle().Foreground(ColorTextDim)
@@ -276,13 +289,14 @@ func (wp *WatcherPanel) renderDetail(dialogWidth int, titleStyle, borderStyle li
 	}
 
 	var sb strings.Builder
+	rule := strings.Repeat("─", dialogWidth-2) // One padding cell on each side.
 
 	// Header
 	dot := wp.statusDot(sel.HealthStatus)
 	header := fmt.Sprintf("%s %s (%s) — %s", dot, sel.Name, sel.Type, sel.Status)
 	sb.WriteString(titleStyle.Render(header))
 	sb.WriteString("\n")
-	sb.WriteString(strings.Repeat("─", dialogWidth))
+	sb.WriteString(rule)
 	sb.WriteString("\n")
 
 	// Recent Events section
@@ -321,7 +335,7 @@ func (wp *WatcherPanel) renderDetail(dialogWidth int, titleStyle, borderStyle li
 		}
 	}
 
-	sb.WriteString(strings.Repeat("─", dialogWidth))
+	sb.WriteString(rule)
 	sb.WriteString("\n")
 
 	// Quick Actions section
@@ -332,7 +346,7 @@ func (wp *WatcherPanel) renderDetail(dialogWidth int, titleStyle, borderStyle li
 	sb.WriteString(actStyle.Render("  [s] Start   [x] Stop   [t] Test"))
 	sb.WriteString("\n")
 
-	sb.WriteString(strings.Repeat("─", dialogWidth))
+	sb.WriteString(rule)
 	sb.WriteString("\n")
 
 	footerStyle := lipgloss.NewStyle().Foreground(ColorTextDim)

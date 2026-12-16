@@ -2,8 +2,12 @@ package ui
 
 import (
 	"fmt"
+	"log/slog"
+	"strconv"
+	"strings"
 	"sync"
 
+	"github.com/asheshgoplani/agent-deck/internal/session"
 	"github.com/charmbracelet/lipgloss"
 )
 
@@ -23,6 +27,9 @@ var darkColors = struct {
 	Bg, Surface, Border, Text, TextDim  lipgloss.Color
 	Accent, Purple, Cyan, Green, Yellow lipgloss.Color
 	Orange, Red, Comment                lipgloss.Color
+	// Brand mark dots (running, waiting, idle) for a dark terminal: the
+	// brand kit's values, with its fixed 256- and 16-colour fallbacks.
+	BrandRunning, BrandWaiting, BrandIdle lipgloss.CompleteColor
 }{
 	Bg:      lipgloss.Color("#1a1b26"),
 	Surface: lipgloss.Color("#24283b"),
@@ -37,6 +44,10 @@ var darkColors = struct {
 	Orange:  lipgloss.Color("#ff9e64"),
 	Red:     lipgloss.Color("#f7768e"),
 	Comment: lipgloss.Color("#787fa0"),
+
+	BrandRunning: lipgloss.CompleteColor{TrueColor: "#5CC98F", ANSI256: "78", ANSI: "2"},
+	BrandWaiting: lipgloss.CompleteColor{TrueColor: "#E8B464", ANSI256: "179", ANSI: "3"},
+	BrandIdle:    lipgloss.CompleteColor{TrueColor: "#959DBD", ANSI256: "103", ANSI: "8"},
 }
 
 // Light Theme - Tokyo Night Light variant
@@ -44,6 +55,8 @@ var lightColors = struct {
 	Bg, Surface, Border, Text, TextDim  lipgloss.Color
 	Accent, Purple, Cyan, Green, Yellow lipgloss.Color
 	Orange, Red, Comment                lipgloss.Color
+	// Brand mark dots for a light terminal (darker, readable on white).
+	BrandRunning, BrandWaiting, BrandIdle lipgloss.CompleteColor
 }{
 	Bg:      lipgloss.Color("#d5d6db"),
 	Surface: lipgloss.Color("#e9e9ec"),
@@ -58,6 +71,10 @@ var lightColors = struct {
 	Orange:  lipgloss.Color("#965027"),
 	Red:     lipgloss.Color("#8c4351"),
 	Comment: lipgloss.Color("#6a6d7c"),
+
+	BrandRunning: lipgloss.CompleteColor{TrueColor: "#485E30", ANSI256: "64", ANSI: "2"},
+	BrandWaiting: lipgloss.CompleteColor{TrueColor: "#855710", ANSI256: "94", ANSI: "3"},
+	BrandIdle:    lipgloss.CompleteColor{TrueColor: "#5E6170", ANSI256: "60", ANSI: "0"},
 }
 
 // Active color variables (set by InitTheme)
@@ -75,18 +92,46 @@ var (
 	ColorOrange  lipgloss.Color
 	ColorRed     lipgloss.Color
 	ColorComment lipgloss.Color
+
+	// Brand mark dot colours (see RenderBrandMark).
+	ColorBrandRunning lipgloss.CompleteColor
+	ColorBrandWaiting lipgloss.CompleteColor
+	ColorBrandIdle    lipgloss.CompleteColor
+
+	// colorDropdownBg is the background of floating menus and input fields:
+	// one step off Surface toward Text. The built-in palettes keep their tuned
+	// values; a [theme_colors] surface override derives it from that surface.
+	colorDropdownBg lipgloss.Color
 )
 
 // themeMu protects global color/style variables during live theme switches.
 // Write lock held by InitTheme; read lock held by GetToolStyle (map access).
 var themeMu sync.RWMutex
 
-// InitTheme sets the active color palette based on theme name
+// InitTheme sets the active color palette based on theme name, then applies
+// the user's [theme_colors.<theme>] overrides.
 // Must be called before any UI rendering
 func InitTheme(theme string) {
+	resolved := ThemeDark
+	if theme == "light" {
+		resolved = ThemeLight
+	}
+	// Load overrides before taking themeMu: a config cache miss parses config.toml.
+	overrides := session.ThemeColorOverrides(string(resolved))
+
 	themeMu.Lock()
 	defer themeMu.Unlock()
-	if theme == "light" {
+	setPalette(resolved)
+	applyColorOverrides(overrides)
+	initStyles()
+}
+
+// dropdownStep is how far colorDropdownBg moves from Surface toward Text when
+// it is derived from an overridden surface.
+const dropdownStep = 0.06
+
+func setPalette(theme Theme) {
+	if theme == ThemeLight {
 		currentTheme = ThemeLight
 		ColorBg = lightColors.Bg
 		ColorSurface = lightColors.Surface
@@ -101,6 +146,10 @@ func InitTheme(theme string) {
 		ColorOrange = lightColors.Orange
 		ColorRed = lightColors.Red
 		ColorComment = lightColors.Comment
+		ColorBrandRunning = lightColors.BrandRunning
+		ColorBrandWaiting = lightColors.BrandWaiting
+		ColorBrandIdle = lightColors.BrandIdle
+		colorDropdownBg = lipgloss.Color("#dcdde2")
 	} else {
 		currentTheme = ThemeDark
 		ColorBg = darkColors.Bg
@@ -116,19 +165,110 @@ func InitTheme(theme string) {
 		ColorOrange = darkColors.Orange
 		ColorRed = darkColors.Red
 		ColorComment = darkColors.Comment
+		ColorBrandRunning = darkColors.BrandRunning
+		ColorBrandWaiting = darkColors.BrandWaiting
+		ColorBrandIdle = darkColors.BrandIdle
+		colorDropdownBg = lipgloss.Color("#292e42")
 	}
-	// Reinitialize styles with new colors
-	initStyles()
 }
 
-// GetCurrentTheme returns the active theme
-func GetCurrentTheme() Theme {
-	return currentTheme
+// applyColorOverrides replaces the palette entries named in overrides.
+// Unknown keys and values that are not #rrggbb are skipped with a warning.
+// brand_running, brand_waiting and brand_idle set the brand mark dots, and an
+// overridden surface also re-derives the floating menu background from it.
+func applyColorOverrides(overrides map[string]string) {
+	brands := map[string]*lipgloss.CompleteColor{
+		"brand_running": &ColorBrandRunning,
+		"brand_waiting": &ColorBrandWaiting,
+		"brand_idle":    &ColorBrandIdle,
+	}
+	slots := map[string]*lipgloss.Color{
+		"bg":       &ColorBg,
+		"surface":  &ColorSurface,
+		"border":   &ColorBorder,
+		"text":     &ColorText,
+		"text_dim": &ColorTextDim,
+		"accent":   &ColorAccent,
+		"purple":   &ColorPurple,
+		"cyan":     &ColorCyan,
+		"green":    &ColorGreen,
+		"yellow":   &ColorYellow,
+		"orange":   &ColorOrange,
+		"red":      &ColorRed,
+		"comment":  &ColorComment,
+	}
+	surfaceSet := false
+	for key, value := range overrides {
+		name := strings.ToLower(strings.TrimSpace(key))
+		value = strings.TrimSpace(value)
+		slot, isSlot := slots[name]
+		brand, isBrand := brands[name]
+		if (!isSlot && !isBrand) || !isHexColor(value) {
+			uiLog.Warn("theme_color_ignored", slog.String("key", key), slog.String("value", value))
+			continue
+		}
+		if isBrand {
+			// One hex for every profile: lipgloss converts it down for
+			// 256-color and 16-color terminals.
+			*brand = lipgloss.CompleteColor{TrueColor: value, ANSI256: value, ANSI: value}
+			continue
+		}
+		*slot = lipgloss.Color(value)
+		surfaceSet = surfaceSet || name == "surface"
+	}
+	if surfaceSet {
+		colorDropdownBg = mixHex(ColorSurface, ColorText, dropdownStep)
+	}
+}
+
+// mixHex returns a moved fraction t of the way from a to b. Both must be
+// #rrggbb (applyColorOverrides validates them); otherwise a is returned.
+func mixHex(a, b lipgloss.Color, t float64) lipgloss.Color {
+	ar, ag, ab, okA := hexRGB(string(a))
+	br, bg, bb, okB := hexRGB(string(b))
+	if !okA || !okB {
+		return a
+	}
+	mix := func(x, y uint8) uint8 { return uint8(float64(x) + (float64(y)-float64(x))*t + 0.5) }
+	return lipgloss.Color(fmt.Sprintf("#%02x%02x%02x", mix(ar, br), mix(ag, bg), mix(ab, bb)))
+}
+
+func hexRGB(s string) (r, g, b uint8, ok bool) {
+	if !isHexColor(s) {
+		return 0, 0, 0, false
+	}
+	rv, _ := strconv.ParseUint(s[1:3], 16, 8)
+	gv, _ := strconv.ParseUint(s[3:5], 16, 8)
+	bv, _ := strconv.ParseUint(s[5:7], 16, 8)
+	return uint8(rv), uint8(gv), uint8(bv), true // #nosec G115 -- ParseUint bitSize 8 bounds each to 0..255
+}
+
+// paletteIsLight reports whether the active background is light. Light
+// backgrounds need captured dark ANSI backgrounds remapped in previews. It
+// reads the effective bg, so a light palette set through [theme_colors] gets
+// the remap whatever the theme key says; a non-hex bg falls back to the theme.
+func paletteIsLight() bool {
+	r, g, b, ok := hexRGB(string(ColorBg))
+	if !ok {
+		return currentTheme == ThemeLight
+	}
+	// Rec. 709 luma on 0..255.
+	return 0.2126*float64(r)+0.7152*float64(g)+0.0722*float64(b) > 127.5
+}
+
+func isHexColor(s string) bool {
+	if len(s) != 7 || s[0] != '#' {
+		return false
+	}
+	_, err := strconv.ParseUint(s[1:], 16, 32)
+	return err == nil
 }
 
 func init() {
-	// Default to dark theme at package init
-	InitTheme("dark")
+	// Default to dark theme at package init; user overrides are applied by the
+	// InitTheme call at startup, so package init never reads config.toml.
+	setPalette(ThemeDark)
+	initStyles()
 }
 
 // Base Styles
@@ -191,6 +331,8 @@ const (
 	IconOpenCode = "🌐"
 	IconCodex    = "💻"
 	IconPi       = "π"
+	IconDevin    = "◇"
+	IconOMP      = "⌥"
 	IconShell    = "🐚"
 )
 
@@ -283,14 +425,6 @@ var (
 	ColorWarning  lipgloss.Color
 	ColorPrimary  lipgloss.Color
 )
-
-// LogoBorderStyle for the grid lines
-var LogoBorderStyle lipgloss.Style
-
-// LogoFrames kept for backward compatibility (empty state default)
-var LogoFrames = [][]string{
-	{"●", "◐", "○"},
-}
 
 // initStyles initializes all style variables with current theme colors
 // Called by InitTheme after color variables are set
@@ -525,11 +659,13 @@ func initStyles() {
 		"hermes":   lipgloss.NewStyle().Foreground(ColorYellow),
 		"deepseek": lipgloss.NewStyle().Foreground(ColorCyan),
 		"pi":       lipgloss.NewStyle().Foreground(ColorAccent),
+		"omp":      lipgloss.NewStyle().Foreground(ColorAccent),
 		"aider":    lipgloss.NewStyle().Foreground(ColorRed),
 		"cursor":   lipgloss.NewStyle().Foreground(ColorAccent),
 		"shell":    lipgloss.NewStyle().Foreground(ColorText),
 		"opencode": lipgloss.NewStyle().Foreground(ColorText),
 		"crush":    lipgloss.NewStyle().Foreground(ColorPurple),
+		"muse":     lipgloss.NewStyle().Foreground(ColorGreen),
 		"kiro-cli": lipgloss.NewStyle().Foreground(ColorGreen),
 	}
 
@@ -552,49 +688,19 @@ func initStyles() {
 	ColorWarning = ColorYellow
 	ColorPrimary = ColorAccent
 
-	// LogoBorderStyle
-	LogoBorderStyle = lipgloss.NewStyle().Foreground(ColorBorder)
 }
 
 // Helper Functions
 
-// MenuKey creates a formatted menu item with key and description
-func MenuKey(key, description string) string {
-	return fmt.Sprintf("%s %s %s",
-		MenuKeyStyle.Render(key),
-		MenuSeparatorStyle.Render("•"),
-		MenuDescStyle.Render(description),
-	)
-}
-
-// StatusIndicator returns a styled status indicator.
-// Read-locked to protect against concurrent style access during live theme switches.
-// Standard symbols: ● running, ◐ waiting, ○ idle, ✕ error, ⟳ starting
-func StatusIndicator(status string) string {
-	themeMu.RLock()
-	defer themeMu.RUnlock()
-	switch status {
-	case "running":
-		return RunningStyle.Render("●")
-	case "waiting":
-		return WaitingStyle.Render("◐")
-	case "idle":
-		return IdleStyle.Render("○")
-	case "error":
-		return ErrorIndicatorStyle.Render("✕")
-	case "starting":
-		return WaitingStyle.Render("⟳") // Use yellow color, spinning arrow symbol
-	default:
-		return IdleStyle.Render("○")
-	}
-}
-
-// ToolIcon returns the icon for a given tool
-// Checks user config for custom tools first, then falls back to built-ins
+// ToolIcon returns the icon for a given tool.
+// The tool registry (built-ins plus [tools.<name>] custom entries) is the
+// source of truth; the switch below is the fallback for names the registry
+// does not know (issue #2136).
 func ToolIcon(tool string) string {
-	// Use session.GetToolIcon which handles custom + built-in
-	// Import would be circular, so we duplicate the logic here
-	// Custom icons are handled by the session layer's GetToolDef
+	tool = session.CanonicalToolName(tool)
+	if icon := session.ToolIconFor(tool); icon != "" {
+		return icon
+	}
 	switch tool {
 	case "claude":
 		return IconClaude
@@ -608,16 +714,20 @@ func ToolIcon(tool string) string {
 		return "🐙"
 	case "crush":
 		return "💘"
+	case "muse":
+		return "🔮"
 	case "cursor":
 		return "📝"
 	case "hermes":
 		return "☤"
 	case "deepseek":
 		return "🐋"
-	case "kiro-cli":
-		return "👻"
 	case "pi":
 		return IconPi
+	case "devin":
+		return IconDevin
+	case "omp":
+		return IconOMP
 	case "shell":
 		return IconShell
 	default:
@@ -625,116 +735,90 @@ func ToolIcon(tool string) string {
 	}
 }
 
-// ToolColor returns the brand color for a given tool
-// Claude=orange (Anthropic), Gemini=purple (Google AI), Codex=cyan, Pi=accent, Aider=red
-func ToolColor(tool string) lipgloss.Color {
-	switch tool {
-	case "claude":
-		return ColorOrange // Anthropic's orange
-	case "gemini":
-		return ColorPurple // Google AI purple
-	case "codex":
-		return ColorCyan // Light blue for OpenAI
-	case "copilot":
-		return ColorAccent // Blue for GitHub Copilot
-	case "crush":
-		return ColorPurple // Pink/magenta for Charm Crush
-	case "cursor":
-		return ColorAccent // Blue for Cursor
-	case "hermes":
-		return ColorYellow // Gold for Hermes Agent
-	case "deepseek":
-		return ColorCyan // DeepSeek Harness
-	case "kiro-cli":
-		return ColorGreen // Green for AWS Kiro CLI
-	case "pi":
-		return ColorAccent
-	case "aider":
-		return ColorRed // Red for Aider
+// paletteColor resolves a registry color value to a lipgloss color. Palette
+// slot names map to the active theme's variables so live theme switches keep
+// working; any other non-empty value is passed to lipgloss verbatim (custom
+// tool hex or ANSI colors). "" reports false so callers use their fallback.
+func paletteColor(value string) (lipgloss.Color, bool) {
+	switch value {
+	case "":
+		return "", false
+	case "orange":
+		return ColorOrange, true
+	case "purple":
+		return ColorPurple, true
+	case "cyan":
+		return ColorCyan, true
+	case "green":
+		return ColorGreen, true
+	case "accent":
+		return ColorAccent, true
+	case "yellow":
+		return ColorYellow, true
+	case "red":
+		return ColorRed, true
 	default:
-		return ColorTextDim // Default gray
+		return lipgloss.Color(value), true
 	}
 }
 
-// GetToolStyle returns cached style for tool or default.
+// GetToolStyle returns the style for tool: the registry's color (built-in
+// palette slot or custom [tools.<name>].color) if one resolves, else the
+// cached built-in style, else DefaultToolStyle. This is the function every
+// row/preview render call site actually uses, so it must consult the
+// registry (session.ToolColorFor) rather than only the hardcoded
+// ToolStyleCache (issue #2136: the registry lookup was first added only to a
+// color helper no render path called).
 // Read-locked to protect against concurrent map access during live theme switches.
 func GetToolStyle(tool string) lipgloss.Style {
 	themeMu.RLock()
 	defer themeMu.RUnlock()
+	if c, ok := paletteColor(session.ToolColorFor(tool)); ok {
+		return lipgloss.NewStyle().Foreground(c)
+	}
 	if style, ok := ToolStyleCache[tool]; ok {
 		return style
 	}
 	return DefaultToolStyle
 }
 
-// RenderLogoIndicator renders a single indicator with appropriate color
-func RenderLogoIndicator(indicator string) string {
-	var color lipgloss.Color
-	switch indicator {
-	case "●":
-		color = ColorGreen // Running
-	case "◐":
-		color = ColorYellow // Waiting
-	case "○":
-		color = ColorTextDim // Idle
-	default:
-		color = ColorTextDim
-	}
-	return lipgloss.NewStyle().Foreground(color).Bold(true).Render(indicator)
+// BrandMarkText is the agent-deck mark in its plain form: running and
+// waiting as filled dots, idle as a hollow ring. Three cells wide.
+const BrandMarkText = "●●○"
+
+// brandMarkWidth is the cells the mark plus its one-space gap take in front
+// of a name ("●●○ Agent Deck").
+const brandMarkWidth = 4
+
+// RenderBrandMark renders the agent-deck mark in the brand colours of the
+// active theme (dark or light). The colour profile picks truecolor, the
+// 256-colour or the 16-colour value; with no colour it is BrandMarkText.
+// No background and no bold, so the terminal's own background shows.
+func RenderBrandMark() string {
+	return renderBrandMarkLit(true, true, true)
 }
 
-// getLogoIndicators returns 3 indicators based on actual session status counts
-// Priority: Running > Waiting > Idle
-// Shows up to 3 indicators reflecting the real state
-func getLogoIndicators(running, waiting, idle int) []string {
-	indicators := make([]string, 0, 3)
-
-	// Add running indicators (green ●)
-	for i := 0; i < running && len(indicators) < 3; i++ {
-		indicators = append(indicators, "●")
+// renderBrandMarkLit renders the mark with only the lit dots in their brand
+// colour; an unlit dot keeps its glyph in the comment colour (the splash
+// screens light the dots in turn while they wait).
+func renderBrandMarkLit(running, waiting, idle bool) string {
+	dot := func(lit bool, c lipgloss.TerminalColor, glyph string) string {
+		if !lit {
+			c = ColorComment
+		}
+		return lipgloss.NewStyle().Foreground(c).Render(glyph)
 	}
-
-	// Add waiting indicators (yellow ◐)
-	for i := 0; i < waiting && len(indicators) < 3; i++ {
-		indicators = append(indicators, "◐")
-	}
-
-	// Fill remaining with idle (gray ○)
-	for len(indicators) < 3 {
-		indicators = append(indicators, "○")
-	}
-
-	return indicators
+	return dot(running, ColorBrandRunning, "●") +
+		dot(waiting, ColorBrandWaiting, "●") +
+		dot(idle, ColorBrandIdle, "○")
 }
 
-// RenderLogoCompact renders the compact inline logo for the header
-// Shows REAL status: running=●, waiting=◐, idle=○
-// Format: ⟨ ● │ ◐ │ ○ ⟩  (using angle brackets for modern look)
-func RenderLogoCompact(running, waiting, idle int) string {
-	indicators := getLogoIndicators(running, waiting, idle)
-	bracketStyle := lipgloss.NewStyle().Foreground(ColorAccent).Bold(true)
-	return bracketStyle.Render("⟨") +
-		" " + RenderLogoIndicator(indicators[0]) +
-		LogoBorderStyle.Render(" │ ") +
-		RenderLogoIndicator(indicators[1]) +
-		LogoBorderStyle.Render(" │ ") +
-		RenderLogoIndicator(indicators[2]) + " " +
-		bracketStyle.Render("⟩")
-}
-
-// RenderLogoLarge renders the large logo for empty state
-// Shows REAL status: running=●, waiting=◐, idle=○
-// Format:
-//
-//	┌──┬──┬──┐
-//	│● │◐ │○ │
-//	└──┴──┴──┘
-func RenderLogoLarge(running, waiting, idle int) string {
-	indicators := getLogoIndicators(running, waiting, idle)
-	top := LogoBorderStyle.Render("┌──┬──┬──┐")
-	mid := LogoBorderStyle.Render("│") + RenderLogoIndicator(indicators[0]) + LogoBorderStyle.Render(" │") +
-		RenderLogoIndicator(indicators[1]) + LogoBorderStyle.Render(" │") +
-		RenderLogoIndicator(indicators[2]) + LogoBorderStyle.Render(" │")
-	bot := LogoBorderStyle.Render("└──┴──┴──┘")
-	return top + "\n" + mid + "\n" + bot
+// withBrandMark puts the mark in front of an already-rendered name when the
+// result fits in avail cells; otherwise it returns the name unchanged, so a
+// narrow box keeps its words and gives up the mark first.
+func withBrandMark(name string, avail int) string {
+	if lipgloss.Width(name)+brandMarkWidth > avail {
+		return name
+	}
+	return RenderBrandMark() + " " + name
 }

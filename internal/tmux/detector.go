@@ -3,15 +3,7 @@ package tmux
 import (
 	"regexp"
 	"strings"
-)
-
-// SessionState represents the detected state of a session
-type SessionState string
-
-const (
-	StateIdle    SessionState = "idle"    // No activity, waiting for user
-	StateBusy    SessionState = "busy"    // Actively working (output changing)
-	StateWaiting SessionState = "waiting" // Showing a prompt, needs input
+	"unicode/utf8"
 )
 
 // =============================================================================
@@ -63,12 +55,19 @@ func (d *PromptDetector) HasPrompt(content string) bool {
 	case "gemini":
 		return d.hasGeminiPrompt(content)
 
+	case "antigravity":
+		content = StripANSI(content)
+		return antigravityPrompt.MatchString(content) &&
+			!antigravityBusy.MatchString(content) &&
+			!antigravityMenuAfterFooter(content)
+
 	case "codex":
 		// Codex/OpenAI CLI patterns.
-		// Busy indicators take priority over prompt markers.
-		lower := strings.ToLower(content)
-		if strings.Contains(lower, "esc to interrupt") ||
-			strings.Contains(lower, "ctrl+c to interrupt") {
+		// Busy indicators take priority over prompt markers, but only when the
+		// phrase has the shape of Codex's live status UI. Assistant prose and
+		// quoted examples remain in the pane above the current composer.
+		if codexLiveStatusLine(content) ||
+			hasCodexInterruptBusyProvenance(content, codexInterruptPhrases...) {
 			return false
 		}
 		// Direct prompt strings
@@ -88,10 +87,125 @@ func (d *PromptDetector) HasPrompt(content string) bool {
 	case "deepseek":
 		return d.hasDeepSeekPrompt(content)
 
+	case "omp":
+		return d.hasOMPPrompt(content)
+
+	case "devin":
+		return d.hasDevinPrompt(content)
+
 	default:
 		// Generic shell - check for common prompts
 		return d.hasShellPrompt(content)
 	}
+}
+
+// Antigravity places its status footer below the ruled composer. Require the
+// footer at the end of the pane: inline mode can leave old frames in view.
+// A bare '>' also appears in transcripts and onboarding menus.
+const (
+	antigravityComposerFrame = `(?m)^[ \t]*─{5,}[ \t]*\n[ \t]*>[^\n]*(?:\n[ \t]*(?:[^─ \t\n][^\n]*)?)*\n[ \t]*─{5,}[ \t]*\n[^\n]*`
+	// Allow a toast or extra status rows, but not enough lines for a newer
+	// composer to have replaced the matched one.
+	antigravityFooterEnd   = `[^\n]*(?:\n[^\n]*){0,3}(?:\n[ \t]*)*\z`
+	antigravityReadyFooter = antigravityComposerFrame + `\? for shortcuts\b` + antigravityFooterEnd
+	antigravityBusyFooter  = antigravityComposerFrame + `(?i:\besc to (?:cancel|interrupt)\b)` + antigravityFooterEnd
+)
+
+var (
+	antigravityPrompt = regexp.MustCompile(antigravityReadyFooter)
+	antigravityBusy   = regexp.MustCompile(antigravityBusyFooter)
+	// antigravityMenuRow matches a sign-in, workspace-trust or first-run row.
+	antigravityMenuRow = regexp.MustCompile(`(?i)(?:Trust this folder\?|Do you trust the contents of this project\?|Select login method:|\d+\. Google OAuth\b|(?:Choose|Select) (?:your |a )?(?:colou?r scheme|rendering mode)|Rendering mode\b)`)
+)
+
+// antigravityMenuAfterFooter rejects a matched ready footer when a menu row
+// follows it. Inline redraw can leave an old composer and its footer visible
+// above a sign-in, workspace-trust or first-run menu, and those rows fit in
+// the footer tail; typing into them (Enter selects the highlighted row) can
+// grant workspace trust.
+func antigravityMenuAfterFooter(content string) bool {
+	// The last footer is the live one; an earlier mention may be a quoted
+	// transcript line above a stale composer.
+	idx := strings.LastIndex(content, "? for shortcuts")
+	if idx < 0 {
+		return false
+	}
+	rest := content[idx:]
+	if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+		rest = rest[nl+1:]
+	} else {
+		return false
+	}
+	seen := 0
+	for _, line := range strings.Split(rest, "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		if antigravityMenuRow.MatchString(line) {
+			return true
+		}
+		if seen++; seen >= 3 {
+			// The ready footer allows a toast or status rows, not a menu.
+			return false
+		}
+	}
+	return false
+}
+
+func (d *PromptDetector) hasOMPPrompt(content string) bool {
+	if strings.Contains(content, "⟨esc⟩") {
+		return false
+	}
+	if ompApprovalPrompt.MatchString(content) {
+		return true
+	}
+	return d.hasShellPrompt(content)
+}
+
+var ompApprovalPrompt = regexp.MustCompile(`(?m)^\s*Allow tool:\s`)
+
+// hasDevinPrompt detects a Devin CLI pane that is waiting for input.
+//
+// Without this arm devin fell through to hasShellPrompt, which looks for
+// "$ ", "# " and "% " — shell prompt glyphs a devin pane never prints (the
+// same failure deepseek had before its own arm). Busy is checked first so a
+// live status line ("… (esc twice to interrupt)") is never read as waiting
+// while an idle footer hint is still on screen. The waiting strings mirror
+// the devin preset's PromptPatterns (patterns.go) so the two cannot drift:
+// the idle composer hints, "blocked:kind=" (question/permission/auth), and
+// the needs-input banners. Anything unexplained falls through to the generic
+// shell heuristic rather than answering a hard "not ready".
+func (d *PromptDetector) hasDevinPrompt(content string) bool {
+	// Busy only from the live status line or busy composer near the bottom
+	// (devinLiveBusyRe), never from a status word in the transcript.
+	if devinLiveBusyRe.MatchString(strings.Join(lastNLines(content, 25), "\n")) {
+		return false
+	}
+	lower := strings.ToLower(content)
+	for _, marker := range devinWaitingCues {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return d.hasShellPrompt(content)
+}
+
+// devinWaitingCues mirror the devin preset's PromptPatterns in patterns.go;
+// its BusyPatterns are devinLiveBusyRe. Keep them in sync.
+var devinWaitingCues = []string{
+	"ask devin to build features, fix bugs, or work on your code",
+	"type @ to mention files",
+	"use /help to see all available slash commands",
+	"use shift+tab to cycle permission modes",
+	"send a message first so the agent can start",
+	"devin is awaiting instructions",
+	"devin finished",
+	"devin needs authentication",
+	"devin went to sleep",
+	"devin crashed. send a message to attempt recovery",
+	"devin encountered an error",
+	"blocked:kind=",
+	"↵ confirm · esc cancel",
 }
 
 // hasDeepSeekPrompt detects a DeepSeek Harness pane that is waiting.
@@ -129,6 +243,13 @@ func (d *PromptDetector) hasDeepSeekPrompt(content string) bool {
 // the two cannot drift.
 var deepSeekWebReadyLine = regexp.MustCompile(`(?mi)^dsh web:\s+https?://`)
 
+// isHorizontalRuleLine reports whether line is one of the box rules Claude
+// draws above and below its input box (optionally carrying the session title
+// at the right edge: "──────── account ─").
+func isHorizontalRuleLine(line string) bool {
+	return strings.HasPrefix(strings.TrimSpace(StripANSI(line)), "─────")
+}
+
 // hasClaudePrompt detects if Claude Code is waiting for input
 // Handles BOTH normal mode AND --dangerously-skip-permissions mode
 //
@@ -144,15 +265,11 @@ var deepSeekWebReadyLine = regexp.MustCompile(`(?mi)^dsh web:\s+https?://`)
 // - CCManager state detection
 // - cli-spinners: github.com/sindresorhus/cli-spinners (dots spinner)
 func (d *PromptDetector) hasClaudePrompt(content string) bool {
-	// Get last 15 lines for analysis (increased from 10 for better context)
-	lines := strings.Split(content, "\n")
-	var lastLines []string
-	for i := len(lines) - 1; i >= 0 && len(lastLines) < 15; i-- {
-		line := strings.TrimSpace(lines[i])
-		if line != "" {
-			lastLines = append([]string{lines[i]}, lastLines...)
-		}
+	if hasClaudeLiveSpinner(content) {
+		return false
 	}
+	// Get last 15 lines for analysis (increased from 10 for better context)
+	lastLines := recentTailLines(content, 15)
 	recentContent := strings.Join(lastLines, "\n")
 	recentLower := strings.ToLower(recentContent)
 
@@ -201,8 +318,10 @@ func (d *PromptDetector) hasClaudePrompt(content string) bool {
 	// Check for timing indicators that show Claude is processing
 	// Claude 2.1.25+ uses whimsical words (90+ words like "Hullaballooing", "Clauding", etc.)
 	// with unicode ellipsis: "✢ Hullaballooing… (53s · ↓ 749 tokens)"
-	// Check for the universal pattern: unicode ellipsis + "tokens" in recent content
-	if strings.Contains(recentLower, "…") && strings.Contains(recentLower, "tokens") {
+	// The ellipsis and "tokens" must share a LINE: the idle footer carries both
+	// on separate lines ("… +24 lines (ctrl+o to expand)" + "new task? /clear
+	// to save 380k tokens"), which is not work (status-light audit, defect F).
+	if hasSameLineTimingCue(recentLower) {
 		return false // Actively processing (any whimsical word with timing info)
 	}
 	// Legacy patterns (pre-2.1.25)
@@ -249,6 +368,9 @@ func (d *PromptDetector) hasClaudePrompt(content string) bool {
 		// Claude Code renders selection options with these indicators
 		"Use arrow keys to navigate",
 		"Press Enter to select",
+		// End-of-session feedback survey ("1: Bad 2: Fine 3: Good 0: Dismiss"):
+		// an open picker awaiting a choice (status-light audit, defect D).
+		"How is Claude doing this session?",
 	}
 	for _, prompt := range permissionPrompts {
 		if strings.Contains(content, prompt) {
@@ -295,11 +417,20 @@ func (d *PromptDetector) hasClaudePrompt(content string) bool {
 
 	// ═══════════════════════════════════════════════════════════════════════
 	// WAITING indicators - Prompt in recent lines (not just last line)
-	// Claude Code's UI has status bar AFTER the prompt, so check last 5 lines
+	// Claude Code's UI has status bar AFTER the prompt, so check last 8 lines:
+	// the footer under the input box runs up to seven lines (rule, status
+	// line, mode line, update notice, compaction hint, /rc), as captured on
+	// live sessions in the status-light audit.
 	// ═══════════════════════════════════════════════════════════════════════
+	// A typed draft may wrap across several two-space-indented rows before
+	// the lower box rule. Keep that whole box in view while still requiring
+	// its closing rule near the live footer.
+	if hasClaudeDraftBox(lastLines) {
+		return true
+	}
 	checkLines := lastLines
-	if len(checkLines) > 5 {
-		checkLines = checkLines[len(checkLines)-5:]
+	if len(checkLines) > 8 {
+		checkLines = checkLines[len(checkLines)-8:]
 	}
 	for _, line := range checkLines {
 		cleanLine := strings.TrimSpace(StripANSI(line))
@@ -377,6 +508,38 @@ func (d *PromptDetector) hasClaudePrompt(content string) bool {
 	return false
 }
 
+// hasClaudeDraftBox accepts a live input box even when its typed text wraps.
+// The composer glyph must follow an upper rule, continuation rows must keep
+// Claude's two-space indent, and the lower rule must be in the recent footer.
+func hasClaudeDraftBox(lines []string) bool {
+	_, _, ok := claudeDraftBoxBounds(lines)
+	return ok
+}
+
+func claudeDraftBoxBounds(lines []string) (int, int, bool) {
+	for i := 0; i+2 < len(lines); i++ {
+		if !isHorizontalRuleLine(lines[i]) {
+			continue
+		}
+		prompt := strings.ReplaceAll(strings.TrimSpace(StripANSI(lines[i+1])), "\u00a0", " ")
+		if !strings.HasPrefix(prompt, "❯ ") {
+			continue
+		}
+		for j := i + 2; j < len(lines); j++ {
+			if isHorizontalRuleLine(lines[j]) {
+				if j >= len(lines)-8 {
+					return i, j, true
+				}
+				break
+			}
+			if !strings.HasPrefix(StripANSI(lines[j]), "  ") {
+				break
+			}
+		}
+	}
+	return 0, 0, false
+}
+
 // =============================================================================
 // Error Banner Detector (issue #1400)
 // =============================================================================
@@ -388,12 +551,19 @@ func (d *PromptDetector) hasClaudePrompt(content string) bool {
 // tool redraws its input prompt below the banner, so prompt detection alone
 // reports waiting while the session cannot actually make progress (#1400).
 //
-// Currently implemented for Claude Code only; other tools return false.
+// Implemented for Claude Code and codex; other tools return false.
 func (d *PromptDetector) HasErrorBanner(content string) bool {
-	if d.tool != "claude" {
+	switch d.tool {
+	case "claude":
+		return hasClaudeErrorBanner(content)
+	case "codex":
+		kind, _ := scanCodexErrorBanner(content)
+		return kind != ""
+	case "kimi":
+		return kimiErrorBannerRe.MatchString(content)
+	default:
 		return false
 	}
-	return hasClaudeErrorBanner(content)
 }
 
 // claudeErrorBannerSubstrings are fragments of error banners Claude Code
@@ -451,7 +621,88 @@ var claudeBannerStructuralMarkers = []string{" · ", `{"type":"error"`}
 // hasClaudeErrorBanner scans the last 15 non-empty lines (same window as
 // hasClaudePrompt) for a banner-shaped error line.
 func hasClaudeErrorBanner(content string) bool {
-	return scanClaudeBannerLines(content, claudeErrorBannerSubstrings)
+	return scanClaudeBannerLines(content, claudeErrorBannerSubstrings) || hasClaudeSyntheticAuthReply(content)
+}
+
+// claudeSyntheticAuthReplyPrefix is the text Claude Code (2.1.322) draws as its
+// own reply to a message sent while logged out ("/logout" or no credentials).
+const claudeSyntheticAuthReplyPrefix = "Not logged in · Please run /login"
+
+// claudeTurnSummaryRe matches the "✻ <verb> for <n>s" line that closes a turn.
+var claudeTurnSummaryRe = regexp.MustCompile(`^[✳✽✶✻✢]\s*\S+ for \d`)
+
+// hasClaudeSyntheticAuthReply reports whether the pane tail shows Claude Code's
+// own logged-out reply:
+//
+//	❯ count to 3
+//	  ⎿  Not logged in · Please run /login
+//
+//	✻ Sautéed for 0s · done 7:45 PM
+//
+// Claude draws it behind "⎿", which scanClaudeBannerLines skips on purpose
+// (quoted tool output), so it needs its own, much narrower match. A false hit
+// parks a healthy session behind an auth hold, so every part must hold:
+//   - the bottom-most "❯" line is the input box (composer), must sit between
+//     two "──" rules, and is skipped;
+//     the next "❯" line up is the NEWEST submitted prompt, so older history
+//     never counts;
+//   - that prompt starts at column 0 and carries text, and the "⎿" line is
+//     directly under it with exactly two spaces of indent (the TUI indents
+//     anything quoted in a reply or code block deeper);
+//   - the text after "⎿" starts with the exact reply;
+//   - between the reply and the input box there is nothing but the closing
+//     turn summary (column 0) and the box rules, so the reply is the whole,
+//     newest turn: not a quote followed by more output, not a pasted transcript
+//     echoed in a running prompt, and not an older turn above a newer prompt
+//     that was mistaken for the input box.
+//
+// A reply under a "● Tool(...)" line has a "●" line above it, never the prompt.
+// When in doubt this returns false: a miss is cheaper than a false hold.
+func hasClaudeSyntheticAuthReply(content string) bool {
+	type pane struct{ raw, trim string }
+	var lines []pane
+	for _, r := range strings.Split(content, "\n") {
+		r = strings.TrimRight(strings.ReplaceAll(StripANSI(r), "\u00a0", " "), " \t\r")
+		if strings.TrimSpace(r) == "" {
+			continue
+		}
+		lines = append(lines, pane{r, strings.TrimSpace(r)})
+	}
+	if len(lines) > 30 {
+		lines = lines[len(lines)-30:]
+	}
+	composer := -1
+	for i := len(lines) - 1; i >= 0; i-- {
+		if isPrompt, hasText := isClaudePromptLine(lines[i].trim); !isPrompt {
+			continue
+		} else if composer < 0 {
+			composer = i
+			continue
+		} else if !hasText || !strings.HasPrefix(lines[i].raw, "❯") {
+			return false
+		}
+		// The input box is drawn between two rules; a newer submitted prompt
+		// (seen when a dialog hides the box) is not.
+		if i+2 >= composer || composer+1 >= len(lines) ||
+			!strings.HasPrefix(lines[composer-1].raw, "──") || !strings.HasPrefix(lines[composer+1].raw, "──") {
+			return false
+		}
+		reply := lines[i+1]
+		if !strings.HasPrefix(reply.raw, "  ⎿") || strings.HasPrefix(reply.raw, "   ") {
+			return false
+		}
+		if !strings.HasPrefix(strings.TrimSpace(strings.TrimPrefix(reply.trim, "⎿")), claudeSyntheticAuthReplyPrefix) {
+			return false
+		}
+		for j := i + 2; j < composer; j++ {
+			if strings.HasPrefix(lines[j].raw, "──") || (j == i+2 && claudeTurnSummaryRe.MatchString(lines[j].raw)) {
+				continue
+			}
+			return false
+		}
+		return true
+	}
+	return false
 }
 
 // scanClaudeBannerLines reports whether any of the last 15 non-empty lines is a
@@ -460,33 +711,28 @@ func hasClaudeErrorBanner(content string) bool {
 // skipped, and an assistant-turn line must also show a structural banner marker
 // so prose merely mentioning the text does not match.
 //
+// The scan only reads the LAST turn (forEachCurrentTurnLine): it walks up from
+// the bottom and stops at the first submitted prompt below which a later turn
+// ran, so a banner the session has since moved past is history, not state
+// (audit C). A banner inside the last turn — including one printed just above
+// that turn's own "✻ Worked for 45s · done" summary, the mid-turn 401 shape
+// #1400 exists for — is current and still matches.
+//
 // Shared by hasClaudeErrorBanner (any tool-rendered failure banner) and the
 // auth-specific scan (authFailureBannerPatterns) so the two can never drift
 // apart on the guards.
 func scanClaudeBannerLines(content string, patterns []string) bool {
-	lines := strings.Split(content, "\n")
-	checked := 0
-	for i := len(lines) - 1; i >= 0 && checked < 15; i-- {
-		line := strings.TrimSpace(StripANSI(lines[i]))
-		if line == "" {
-			continue
-		}
-		checked++
+	return forEachCurrentTurnLine(content, 15, func(line string) bool {
 		if hasAnyPrefix(line, claudeQuotedLinePrefixes) {
-			continue
+			return false
 		}
 		// On an assistant-turn line, require a structural banner marker so
 		// prose mentioning the banner text is not misread as a live banner.
 		if strings.HasPrefix(line, claudeAssistantLinePrefix) && !containsAny(line, claudeBannerStructuralMarkers) {
-			continue
+			return false
 		}
-		for _, pat := range patterns {
-			if strings.Contains(line, pat) {
-				return true
-			}
-		}
-	}
-	return false
+		return containsAny(line, patterns)
+	})
 }
 
 // containsAny reports whether s contains any of the given substrings.
@@ -535,6 +781,126 @@ func (d *PromptDetector) hasCodexPromptMarker(content string) bool {
 		}
 	}
 	return false
+}
+
+var codexInterruptPhrases = []string{"esc to interrupt", "ctrl+c to interrupt"}
+
+const codexLegacySpinnerGlyphs = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+// hasCodexInterruptBusyProvenance reports whether a recent line is a live
+// Codex busy status rather than assistant/user prose that merely repeats an
+// interrupt phrase. Codex renders either an older standalone instruction
+// ("esc to interrupt" / "press esc to interrupt") or an activity label with
+// a parenthesized elapsed/interrupt status, optionally followed by inline
+// context ("Working (3s • esc to interrupt) · 1 background terminal running").
+//
+// Current Codex renders this structure in status_indicator_widget.rs: a
+// user-facing header, fmt_elapsed_compact output, a bullet and interrupt hint,
+// then optional ` · `-prefixed inline messages. A legacy braille-spinner form
+// without elapsed time is retained. Requiring one of those structures avoids
+// treating arbitrary "-ing" prose as activity.
+func hasCodexInterruptBusyProvenance(content string, phrases ...string) bool {
+	return hasCodexInterruptBusyProvenanceLines(lastNLines(content, 3), phrases...)
+}
+
+func hasCodexInterruptBusyProvenanceLines(lines []string, phrases ...string) bool {
+	for _, line := range lines {
+		clean := strings.ToLower(strings.TrimSpace(StripANSI(line)))
+		if clean == "" {
+			continue
+		}
+
+		for _, phrase := range phrases {
+			phrase = strings.ToLower(strings.TrimSpace(phrase))
+			if phrase == "" || !strings.Contains(clean, phrase) {
+				continue
+			}
+			if clean == phrase || clean == "press "+phrase {
+				return true
+			}
+
+			for searchFrom := 0; searchFrom < len(clean); {
+				phraseStart := strings.Index(clean[searchFrom:], phrase)
+				if phraseStart < 0 {
+					break
+				}
+				phraseStart += searchFrom
+				phraseEnd := phraseStart + len(phrase)
+				searchFrom = phraseEnd
+
+				if phraseEnd >= len(clean) || clean[phraseEnd] != ')' {
+					continue
+				}
+				remainder := clean[phraseEnd+1:]
+				if remainder != "" && !strings.HasPrefix(remainder, " · ") {
+					continue
+				}
+
+				openParen := strings.LastIndex(clean[:phraseStart], "(")
+				if openParen <= 0 {
+					continue
+				}
+				lead := strings.TrimSpace(clean[:openParen])
+				if lead == "" {
+					continue
+				}
+				interruptPrefix := strings.TrimSpace(clean[openParen+1 : phraseStart])
+				if isCodexElapsedInterruptPrefix(interruptPrefix) {
+					return true
+				}
+
+				first, _ := utf8.DecodeRuneInString(lead)
+				if strings.ContainsRune(codexLegacySpinnerGlyphs, first) &&
+					strings.TrimSpace(strings.TrimPrefix(lead, string(first))) != "" &&
+					interruptPrefix == "" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isCodexElapsedInterruptPrefix(prefix string) bool {
+	prefix = strings.TrimSpace(prefix)
+	separator := strings.LastIndexAny(prefix, "•·")
+	if separator <= 0 {
+		return false
+	}
+	if trailing := strings.TrimSpace(prefix[separator:]); trailing != "•" && trailing != "·" {
+		return false
+	}
+
+	elapsed := strings.TrimSpace(prefix[:separator])
+	first, rest, found := strings.Cut(elapsed, " ")
+	if !found {
+		return isCodexElapsedPart(first, 's', 0)
+	}
+	second, third, found := strings.Cut(rest, " ")
+	if !found {
+		return isCodexElapsedPart(first, 'm', 0) &&
+			isCodexElapsedPart(second, 's', 2)
+	}
+	return !strings.Contains(third, " ") &&
+		isCodexElapsedPart(first, 'h', 0) &&
+		isCodexElapsedPart(second, 'm', 2) &&
+		isCodexElapsedPart(third, 's', 2)
+}
+
+func isCodexElapsedPart(part string, unit byte, exactDigits int) bool {
+	if len(part) < 2 || part[len(part)-1] != unit {
+		return false
+	}
+	digits := part[:len(part)-1]
+	if exactDigits > 0 && len(digits) != exactDigits {
+		return false
+	}
+	for i := range len(digits) {
+		if digits[i] < '0' || digits[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // hasCursorPrompt detects when the Cursor Agent CLI is waiting for input.
@@ -734,18 +1100,24 @@ func StripANSI(content string) string {
 				i = j
 				continue
 			}
-			// OSC sequence: ESC ] ... BEL
+			// OSC sequence: ESC ] ... BEL or ST (ESC \), whichever comes first.
+			// Preferring a later BEL over an earlier ST would swallow the
+			// visible text between them.
 			if i+1 < len(content) && content[i+1] == ']' {
-				// Find BEL terminator
-				bellPos := strings.Index(content[i:], "\x07")
+				rest := content[i:]
+				bellPos := strings.IndexByte(rest, '\x07')
+				// Look for ST only before the BEL so a BEL-terminated
+				// sequence never rescans the rest of the content.
+				stScope := rest
 				if bellPos != -1 {
-					i += bellPos + 1
+					stScope = rest[:bellPos]
+				}
+				if stPos := strings.Index(stScope, "\x1b\\"); stPos != -1 {
+					i += stPos + 2
 					continue
 				}
-				// No BEL found - find ST (ESC \) as alternative terminator
-				stPos := strings.Index(content[i:], "\x1b\\")
-				if stPos != -1 {
-					i += stPos + 2
+				if bellPos != -1 {
+					i += bellPos + 1
 					continue
 				}
 			}
@@ -769,10 +1141,155 @@ func StripANSI(content string) string {
 			i = j
 			continue
 		}
-		// Regular character - copy to output
-		b.WriteByte(content[i])
-		i++
+		// Copy a whole UTF-8 character so a continuation byte such as 0x9B
+		// cannot be mistaken for a standalone 8-bit CSI introducer. ASCII
+		// takes the byte path: decoding every rune costs ~40% on ANSI-heavy
+		// captures that are almost entirely ASCII.
+		if content[i] < utf8.RuneSelf {
+			b.WriteByte(content[i])
+			i++
+			continue
+		}
+		_, size := utf8.DecodeRuneInString(content[i:])
+		b.WriteString(content[i : i+size])
+		i += size
 	}
 
 	return b.String()
 }
+
+// claudeFooterMaxLines bounds the footer Claude Code draws under its
+// composer: the status line, the mode line and one row per background agent
+// or workflow ("← for agents"). Longer is not a footer.
+const claudeFooterMaxLines = 64
+
+// claudeFooterBelow reports whether lines (everything under the composer's
+// lower rule) are only Claude Code's own footer: each non-blank line indented
+// the way Claude draws it, no further rule, and not more than
+// claudeFooterMaxLines (ASK-201: a conductor running many agents lists them
+// all there, which pushed the composer out of the 8-line window). Program
+// output after Claude exited, a shell prompt or a dialog under another rule
+// is not a footer.
+func claudeFooterBelow(lines []string) bool {
+	if len(lines) > claudeFooterMaxLines {
+		return false
+	}
+	for _, line := range lines {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		if isHorizontalRuleLine(line) || (!strings.HasPrefix(line, " ") && !strings.HasPrefix(line, " ")) {
+			return false
+		}
+	}
+	return true
+}
+
+// AgentComposerVisible reports whether the pane shows the input composer of
+// an agent that reads pasted image paths (Claude Code, Gemini, OpenCode).
+// Remote attach turns Ctrl+V with a clipboard image into an upload only then,
+// not in an editor, shell, or dialog that happens to run in the pane. For Claude the
+// composer is its prompt line (❯, or > on older builds; empty or with a draft)
+// between two horizontal rules, the lower one in the pane's last 8 lines;
+// a busy turn keeps the composer, so a paste then queues as typed text does.
+func AgentComposerVisible(tool, content string) bool {
+	content = StripANSI(content)
+	switch tool {
+	case "claude":
+		lines := strings.Split(strings.TrimRight(content, "\n "), "\n")
+		for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+			lines = lines[:len(lines)-1]
+		}
+		for i := 0; i+2 < len(lines); i++ {
+			if !isHorizontalRuleLine(lines[i]) {
+				continue
+			}
+			prompt := strings.TrimSpace(strings.ReplaceAll(lines[i+1], " ", " "))
+			if prompt != "❯" && prompt != ">" && !strings.HasPrefix(prompt, "❯ ") && !strings.HasPrefix(prompt, "> ") {
+				continue
+			}
+			for j := i + 2; j < len(lines); j++ {
+				if isHorizontalRuleLine(lines[j]) {
+					if j >= len(lines)-8 || claudeFooterBelow(lines[j+1:]) {
+						return true
+					}
+					break
+				}
+			}
+		}
+		return false
+	case "gemini":
+		return NewPromptDetector("gemini").HasPrompt(content)
+	case "opencode", "opencode2":
+		return hasOpenCodeComposer(content)
+	}
+	return false
+}
+
+// OpenCode keeps this frame and a footer below it even when the placeholder
+// has been replaced by a draft. Require the intact frame near the bottom: a
+// dialog can leave fragments of the composer visible behind it.
+func hasOpenCodeComposer(content string) bool {
+	// A dialog leaves the composer visible behind its semi-transparent
+	// backdrop, and the transcript beside it keeps its text, so match the
+	// close label anywhere on the row rather than at the line start.
+	if openCodeModalHeader.MatchString(content) {
+		return false
+	}
+	lines := recentTailLines(content, 8)
+	// The home screen may show a version (including prereleases) below the frame.
+	if n := len(lines); n > 0 && openCodeVersionLine.MatchString(strings.TrimSpace(lines[n-1])) {
+		lines = lines[:n-1]
+	}
+	// The hints under the frame are optional: OpenCode hides them below 44
+	// columns and when the usage readout leaves no room, and either the
+	// readout or nothing at all can be the last line instead.
+	if n := len(lines); n > 1 && !openCodeFrameBorder(lines[n-1]) {
+		if !openCodeComposerFooterLine(lines[n-1]) {
+			return false
+		}
+		lines = lines[:n-1]
+	}
+	n := len(lines)
+	if n < 2 || !openCodeFrameBorder(lines[n-1]) {
+		return false
+	}
+	// A real composer draws at least three consecutive spine rows above the
+	// guide (blank, draft, blank, "Build · …"). A dialog can leave the guide
+	// and footer visible while covering all but one or two rows above it, so
+	// counting the spine keeps that pane closed to a paste.
+	spines := 0
+	for i := n - 2; i >= 0 && strings.HasPrefix(strings.TrimSpace(lines[i]), "┃"); i-- {
+		spines++
+	}
+	return spines >= 3
+}
+
+// openCodeFrameBorder matches the composer's bottom rule: a left spine and
+// then only the upper-half block, with nothing after it.
+func openCodeFrameBorder(line string) bool {
+	rule := strings.TrimSpace(line)
+	return strings.HasPrefix(rule, "╹▀▀▀▀▀") &&
+		strings.Trim(strings.TrimPrefix(rule, "╹"), "▀") == ""
+}
+
+// openCodeComposerFooterLine reports whether a line below the frame is
+// compatible with the composer's footer. The command-palette shortcut is
+// user-configurable and the hint may be absent, so only what proves the pane
+// is somewhere else is rejected: shell mode, an interrupted turn, or a shell
+// prompt where the agent used to be.
+func openCodeComposerFooterLine(line string) bool {
+	return !openCodeFooterElsewhere.MatchString(line)
+}
+
+var (
+	openCodeVersionLine = regexp.MustCompile(`^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$`)
+	// A dialog title or footer row: the close label sits a few columns right
+	// of some text, followed by padding or the end of the line. Shell mode
+	// reads "esc exit shell mode", which the optional label does not match.
+	openCodeModalHeader = regexp.MustCompile(`(?m)\S {4,}esc(?:/enter| close)?(?: {2,}| *$)`)
+	// Footers that mean the pane is not sitting at an idle composer. Shell
+	// prompts count even when the frame above them survived: a footerless
+	// pane can end on `❯`, `➜` or `bash-5.2$` after OpenCode exits.
+	openCodeFooterElsewhere = regexp.MustCompile(`(?i)\besc (?:again to interrupt|interrupt|exit shell mode|shell)\b|^\s*[$%#❯➜>](?:\s|$)|^\s*[\w.-]+@[\w.-]+:|[$#❯➜>]\s*$`)
+)

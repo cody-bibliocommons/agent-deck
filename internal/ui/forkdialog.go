@@ -60,22 +60,30 @@ type ForkDialog struct {
 	conductorCursor   int // 0 = None, 1..n = conductorSessions[0..n-1]
 }
 
+// forkDialogBaseWidth is the Fork box's .Width() up to 80 columns and
+// forkDialogInputWidth its fields' width at that size; both grow on a wider
+// terminal.
+const (
+	forkDialogBaseWidth  = 50
+	forkDialogInputWidth = 40
+)
+
 // NewForkDialog creates a new fork dialog
 func NewForkDialog() *ForkDialog {
-	nameInput := textinput.New()
+	nameInput := newTextInput()
 	nameInput.Placeholder = "Session name"
 	nameInput.CharLimit = MaxNameLength
-	nameInput.Width = 40
+	nameInput.Width = forkDialogInputWidth
 
-	groupInput := textinput.New()
+	groupInput := newTextInput()
 	groupInput.Placeholder = "Group path (optional)"
 	groupInput.CharLimit = 64
-	groupInput.Width = 40
+	groupInput.Width = forkDialogInputWidth
 
-	branchInput := textinput.New()
+	branchInput := newTextInput()
 	branchInput.Placeholder = "fork/branch-name"
 	branchInput.CharLimit = 100
-	branchInput.Width = 40
+	branchInput.Width = forkDialogInputWidth
 
 	return &ForkDialog{
 		nameInput:    nameInput,
@@ -132,27 +140,6 @@ func (d *ForkDialog) currentFocus() forkFocusTarget {
 		i = len(targets) - 1
 	}
 	return targets[i]
-}
-
-// currentFocusName returns the lowercase name of the current focus target.
-func (d *ForkDialog) currentFocusName() string {
-	switch d.currentFocus() {
-	case forkFocusName:
-		return "name"
-	case forkFocusGroup:
-		return "group"
-	case forkFocusConductor:
-		return "conductor"
-	case forkFocusBranch:
-		return "branch"
-	case forkFocusCarryState:
-		return "carryState"
-	case forkFocusGitignored:
-		return "gitignored"
-	case forkFocusOptions:
-		return "options"
-	}
-	return ""
 }
 
 // setFocus moves focus to the given target if it is currently visible, then
@@ -620,13 +607,19 @@ func (d *ForkDialog) View() string {
 		Foreground(ColorAccent).
 		Bold(true)
 
-	// Responsive dialog width
-	dialogWidth := 50
+	// Responsive dialog width: 50 up to 80 columns, wider on a wider
+	// terminal (scaledDialogWidth), shrunk on a narrow one.
+	dialogWidth := scaledDialogWidth(forkDialogBaseWidth, dialogMaxWidth, d.width)
 	if d.width > 0 && d.width < dialogWidth+10 {
 		dialogWidth = d.width - 10
 		if dialogWidth < 35 {
 			dialogWidth = 35
 		}
+	}
+	// The fields grow with the box, so a long name or group path shows whole.
+	inputWidth := grownInputWidth(forkDialogInputWidth, forkDialogBaseWidth, dialogWidth)
+	for _, in := range []*textinput.Model{&d.nameInput, &d.groupInput, &d.branchInput} {
+		setTextInputWidth(in, inputWidth)
 	}
 
 	boxStyle := lipgloss.NewStyle().
@@ -675,7 +668,7 @@ func (d *ForkDialog) View() string {
 			conductorSection += itemStyle.Render("    None") + "\n"
 		}
 		for i, inst := range d.conductorSessions {
-			name := strings.TrimPrefix(inst.Title, "conductor-")
+			name := conductorDisplayName(inst)
 			label := name + " (" + shortPath(inst.ProjectPath) + ")"
 			if d.conductorCursor == i+1 {
 				conductorSection += selectedStyle.Render("  ▶ "+label) + "\n"
@@ -766,30 +759,109 @@ func (d *ForkDialog) View() string {
 		errLine = "\n" + errStyle.Render("  ⚠ "+d.validationErr) + "\n"
 	}
 
-	helpText := "Enter create │ Esc cancel │ Tab next │ s sandbox │ Space toggle"
+	// At most two footer rows, broken between hints instead of mid-item
+	// ("s" / "sandbox"). Only when two rows are too narrow do the trailing
+	// hints drop out; Tab next, Enter and Esc never do.
+	helpItems, helpDrop := []string{"Enter create", "Esc cancel", "Tab next", "s sandbox", "Space toggle"}, []int{4, 3}
 	if d.currentFocus() == forkFocusBranch {
 		if d.branchPicker != nil && d.branchPicker.IsVisible() {
-			helpText = "Type filter │ ↑↓ navigate │ Enter select │ Esc close"
+			helpItems, helpDrop = []string{"Type filter", "↑↓ navigate", "Enter select", "Esc close"}, []int{1, 0}
 		} else {
-			helpText = "^F branch search │ Enter create │ Esc cancel │ Tab next"
+			helpItems, helpDrop = []string{"^F branch search", "Enter create", "Esc cancel", "Tab next"}, nil
 		}
 	}
+	helpText := renderDialogFooterRows(dialogWidth-boxStyle.GetHorizontalPadding(), 2, " │ ", helpItems, helpDrop...)
 
-	content := titleStyle.Render("Fork Session") + "\n\n" +
-		nameLabel + "\n" +
+	optionsView := d.optionsPanel.View()
+	beforeOptions := nameLabel + "\n" +
 		"  " + d.nameInput.View() + "\n\n" +
 		groupLabel + "\n" +
 		"  " + d.groupInput.View() + "\n" +
 		conductorSection +
 		worktreeSection +
-		sandboxSection + "\n" +
-		d.optionsPanel.View() +
-		errLine + "\n" +
-		lipgloss.NewStyle().Foreground(ColorComment).
-			Render(helpText)
+		sandboxSection + "\n"
 
-	dialog := boxStyle.Render(content)
+	// One body element per row between the title and the key hints, so a
+	// short terminal scrolls the form around the focused row while the
+	// title and the hints stay on screen. Joined, the sections are exactly
+	// title + "\n\n" + form + "\n" + hints.
+	body := strings.Split(beforeOptions+optionsView+errLine, "\n")
+	dialog := renderFittedDialog(boxStyle, centeredDialogHeight(d.height), dialogSections{
+		head:  []string{titleStyle.Render("Fork Session"), ""},
+		body:  body,
+		focus: d.focusedRow(body, strings.Count(beforeOptions, "\n")),
+		foot:  []string{lipgloss.NewStyle().Foreground(ColorComment).Render(helpText)},
+	})
 
-	// Center the dialog on screen
-	return lipgloss.Place(d.width, d.height, lipgloss.Center, lipgloss.Center, dialog)
+	return centerInScreen(dialog, d.width, d.height)
+}
+
+// focusedRow is the row of the rendered form (split into rows) that holds
+// the focused field, so a scrolled dialog keeps it on screen. optionsRow is
+// the first row of the options panel.
+func (d *ForkDialog) focusedRow(rows []string, optionsRow int) int {
+	find := func(from int, match func(string) bool) int {
+		for i := from; i < len(rows); i++ {
+			if match(stripAnsi(rows[i])) {
+				return i
+			}
+		}
+		return 0
+	}
+	prefix := func(p string) func(string) bool {
+		return func(row string) bool { return strings.HasPrefix(row, p) }
+	}
+	marked := func(label string) func(string) bool {
+		return func(row string) bool { return strings.Contains(row, "▶") && strings.Contains(row, label) }
+	}
+	switch d.currentFocus() {
+	case forkFocusGroup:
+		return find(0, prefix("▶ Group:"))
+	case forkFocusConductor:
+		return find(0, prefix("▶ Conductor:")) + 1 + d.conductorCursor
+	case forkFocusBranch:
+		branchRow := find(0, prefix("▶ Branch:"))
+		if d.branchPicker != nil && d.branchPicker.IsVisible() && len(d.branchPicker.branches) > 0 {
+			selected := "▶ " + d.branchPicker.branches[d.branchPicker.cursor]
+			for i := branchRow + 1; i < len(rows); i++ {
+				if strings.Contains(stripAnsi(rows[i]), selected) {
+					return i
+				}
+			}
+		}
+		return branchRow
+	case forkFocusCarryState:
+		return find(0, marked("Carry parent state"))
+	case forkFocusGitignored:
+		return find(0, marked("Include gitignored"))
+	case forkFocusOptions:
+		if row := find(optionsRow, func(row string) bool { return strings.Contains(row, "▶") }); row >= optionsRow {
+			return row
+		}
+		return optionsRow
+	}
+	return 0
+}
+
+// conductorDisplayName is the name shown for a conductor session in the
+// conductor pickers and heartbeat text: its resolved conductor name (stable
+// across a decorated or renamed title), falling back to the title for a
+// session that does not resolve to a conductor.
+func conductorDisplayName(inst *session.Instance) string {
+	if name := inst.ResolveConductorNameThreadSafe(); name != "" {
+		return name
+	}
+	return inst.GetTitleThreadSafe()
+}
+
+// restylePlaceholders re-applies the palette's placeholder colour to the
+// inputs this ForkDialog keeps, after a live theme switch.
+func (d *ForkDialog) restylePlaceholders() {
+	if d == nil {
+		return
+	}
+	restyleTextInput(&d.nameInput)
+	restyleTextInput(&d.groupInput)
+	restyleTextInput(&d.branchInput)
+	d.optionsPanel.restylePlaceholders()
 }

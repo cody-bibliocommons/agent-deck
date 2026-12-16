@@ -52,15 +52,27 @@ func MergePanelConfigOntoDisk(panel *UserConfig) (*UserConfig, error) {
 		merged.SyncTitle = panel.SyncTitle
 	}
 
-	// ── Gemini / Codex (panel manages YoloMode only) ───────────────────
+	// ── Gemini / Codex / Hermes (panel manages YoloMode only) ──────────
 	merged.Gemini.YoloMode = panel.Gemini.YoloMode
 	merged.Codex.YoloMode = panel.Codex.YoloMode
+	merged.Hermes.YoloMode = panel.Hermes.YoloMode
 
-	// ── Updates (panel manages CheckEnabled + AutoUpdate) ──────────────
+	// ── Kimi (panel manages PermissionMode only; default_model is
+	// TOML-only, like the other providers) ──────────────────────────────
+	merged.Kimi.PermissionMode = panel.Kimi.PermissionMode
+
+	// ── Updates (panel manages CheckEnabled, AutoUpdate, AutoInstall,
+	// AutoRestart) ─────────────────────────────────────────────────────
 	if panel.Updates.CheckEnabled != nil {
 		merged.Updates.CheckEnabled = panel.Updates.CheckEnabled
 	}
 	merged.Updates.AutoUpdate = panel.Updates.AutoUpdate
+	if panel.Updates.AutoInstall != nil {
+		merged.Updates.AutoInstall = panel.Updates.AutoInstall
+	}
+	if panel.Updates.AutoRestart != nil {
+		merged.Updates.AutoRestart = panel.Updates.AutoRestart
+	}
 
 	// ── Logs (panel manages 3 fields; other Logs.* preserved) ──────────
 	merged.Logs.MaxSizeMB = panel.Logs.MaxSizeMB
@@ -79,13 +91,15 @@ func MergePanelConfigOntoDisk(panel *UserConfig) (*UserConfig, error) {
 	// ── Maintenance.Enabled (only field panel manages) ─────────────────
 	merged.Maintenance.Enabled = panel.Maintenance.Enabled
 
-	// ── Claude subset (DangerousMode + ConfigDir; ExtraArgs, AutoMode,
-	//    UseChrome, HooksEnabled, etc. preserved from disk) ─────────────
+	// ── Claude subset (DangerousMode + ConfigDir + DefaultAccount;
+	//    ExtraArgs, AutoMode, UseChrome, HooksEnabled, etc. preserved
+	//    from disk) ─────────────────────────────────────────────────────
 	if panel.Claude.DangerousMode != nil {
 		merged.Claude.DangerousMode = panel.Claude.DangerousMode
 	}
 	// Panel deliberately writes "" when the user wants to clear the field.
 	merged.Claude.ConfigDir = panel.Claude.ConfigDir
+	merged.Claude.DefaultAccount = panel.Claude.DefaultAccount
 
 	// ── Preview subset (panel manages Show* + NotesOutputSplit; the
 	//    nested Analytics sub-table stays from disk) ───────────────────
@@ -107,8 +121,14 @@ func MergePanelConfigOntoDisk(panel *UserConfig) (*UserConfig, error) {
 	merged.Display.ShowSessionTimestamps = panel.Display.ShowSessionTimestamps
 	merged.Display.ShowPaneTitles = panel.Display.ShowPaneTitles
 
-	// ── UI subset (panel manages show_only_installed_tools; hidden_tools
-	//    is edited via ToolVisibilityPanel) ─────────────────────────────
+	// ── UI subset (panel manages embedded terminal and show_only_installed_tools;
+	//    hidden_tools is edited via ToolVisibilityPanel) ──────────────────────────
+	if panel.UI.EmbeddedTerminal != nil {
+		merged.UI.EmbeddedTerminal = panel.UI.EmbeddedTerminal
+	}
+	if panel.UI.SidebarDensity != "" {
+		merged.UI.SidebarDensity = panel.UI.SidebarDensity
+	}
 	merged.UI.ShowOnlyInstalledTools = panel.UI.ShowOnlyInstalledTools
 
 	// ── SystemStats subset ─────────────────────────────────────────────

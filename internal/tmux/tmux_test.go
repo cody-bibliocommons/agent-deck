@@ -407,6 +407,24 @@ press esc to exit cancel`,
 press enter to send the message`,
 			expected: false,
 		},
+		{
+			name: "fresh home screen logo with idle prompt",
+			content: `█▀▀█ █▀▀█ █▀▀█ █▀▀▄ █▀▀▀ █▀▀█ █▀▀█ █▀▀█
+█  █ █  █ █▀▀▀ █  █ █    █  █ █  █ █▀▀▀
+▀▀▀▀ █▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀
+┃ Ask anything… "Fix a TODO in the codebase"`,
+			expected: false,
+		},
+		{
+			name:     "static pulse character with question prompt",
+			content:  "░ Progress: 100%\nenter submit     esc dismiss",
+			expected: false,
+		},
+		{
+			name:     "busy interrupt hint overrides idle prompt",
+			content:  "┃ Ask anything\n█\nesc interrupt",
+			expected: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -610,8 +628,8 @@ func TestDetectToolKeepsRecognizedRuntimeWhenPaneCommandIsChildTool(t *testing.T
 	}
 }
 
-// Same guard for the content fallback: an unrecognized foreground command must
-// not open the door for conversation text to relabel a recognized runtime.
+// An unrecognized foreground command must not open the door for conversation
+// text to relabel a recognized runtime. Pane text is not a detection input.
 func TestDetectToolKeepsRecognizedRuntimeWhenContentMentionsOtherTool(t *testing.T) {
 	sess := NewSession("tool-detection-child-shell", "/tmp")
 	sess.Command = "shell"
@@ -627,6 +645,169 @@ func TestDetectToolKeepsRecognizedRuntimeWhenContentMentionsOtherTool(t *testing
 	}
 }
 
+func TestDetectToolDoesNotPromoteScreenText(t *testing.T) {
+	for _, command := range []string{"zsh", "nvim", "node", ""} {
+		for _, content := range []string{
+			"Gemini API key; OpenCode is running inside Neovim",
+			"OpenAI GPT model",
+			"codex --help",
+			"Welcome to Claude Code!",
+		} {
+			t.Run(command+"/"+content, func(t *testing.T) {
+				sess := NewSession("tool-detection-screen-text", "/tmp")
+				sess.Command = "shell"
+				sess.cacheContent = content
+				sess.cacheTime = time.Now()
+				seedPaneCommand(t, sess.Name, command)
+
+				if got := sess.DetectTool(); got != "shell" {
+					t.Fatalf("DetectTool() = %q, want shell for foreground %q and incidental text %q", got, command, content)
+				}
+				if got := sess.ForceDetectTool(); got != "shell" {
+					t.Fatalf("ForceDetectTool() = %q, want shell", got)
+				}
+			})
+		}
+	}
+}
+
+func TestDetectToolWithoutPaneInfoDoesNotPromoteScreenText(t *testing.T) {
+	sess := NewSession("tool-detection-no-pane-info", "/tmp")
+	sess.Command = "shell"
+	sess.cacheContent = "Gemini OpenAI Codex OpenCode Claude Code"
+	sess.cacheTime = time.Now()
+	seedPaneCommand(t, "another-session", "gemini")
+
+	if got := sess.DetectTool(); got != "shell" {
+		t.Fatalf("DetectTool() = %q, want shell without process evidence", got)
+	}
+}
+
+func TestDetectToolPreservesConfiguredIdentityOverScreenText(t *testing.T) {
+	for _, tool := range []string{"claude", "gemini", "opencode", "codex"} {
+		t.Run(tool, func(t *testing.T) {
+			sess := NewSession("tool-detection-configured", "/tmp")
+			sess.Command = tool
+			sess.cacheContent = "Gemini OpenAI Codex OpenCode Claude Code"
+			sess.cacheTime = time.Now()
+			seedPaneCommand(t, sess.Name, "nvim")
+
+			if got := sess.DetectTool(); got != tool {
+				t.Fatalf("DetectTool() = %q, want configured tool %q", got, tool)
+			}
+		})
+	}
+}
+
+func TestDetectToolDoesNotPromoteLiveShellOutput(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+	sess := NewSession("tool-detection-live-output", t.TempDir())
+	sess.Command = "shell"
+	sess.SocketName = fmt.Sprintf("agentdeck-detection-test-%d", time.Now().UnixNano())
+	output, err := exec.Command("tmux", "-L", sess.SocketName, "-f", "/dev/null",
+		"new-session", "-d", "-s", sess.Name,
+		"printf 'Gemini OpenAI Codex OpenCode Claude Code\\n'; exec sleep 60").CombinedOutput()
+	if err != nil {
+		t.Fatalf("create isolated tmux server: %v: %s", err, output)
+	}
+	t.Cleanup(func() {
+		_ = exec.Command("tmux", "-L", sess.SocketName, "kill-server").Run()
+	})
+
+	// Read a real pane, not the content cache used by the unit tests above.
+	deadline := time.Now().Add(5 * time.Second)
+	var content string
+	for time.Now().Before(deadline) {
+		output, err = exec.Command("tmux", "-L", sess.SocketName,
+			"capture-pane", "-p", "-t", sess.Name).CombinedOutput()
+		if err != nil {
+			t.Fatalf("capture isolated pane: %v: %s", err, output)
+		}
+		content = string(output)
+		if strings.Contains(content, "Gemini OpenAI Codex OpenCode Claude Code") {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	require.Contains(t, content, "Gemini OpenAI Codex OpenCode Claude Code")
+	seedPaneCommand(t, "another-session", "") // no process-cache entry for this pane
+	got := sess.DetectTool()
+	t.Logf("live pane output: %q; detected tool: %s", strings.TrimSpace(content), got)
+	if got != "shell" {
+		t.Fatalf("DetectTool() = %q, want shell for incidental live output", got)
+	}
+}
+
+func BenchmarkDetectToolIgnoresScreenText(b *testing.B) {
+	sess := NewSession("tool-detection-benchmark", "/tmp")
+	sess.Command = "shell"
+	sess.cacheContent = "Gemini OpenAI Codex OpenCode Claude Code"
+	sess.cacheTime = time.Now().Add(time.Hour)
+	sess.toolDetectExpiry = 0
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		sess.detectedTool = ""
+		sess.DetectTool()
+	}
+}
+
+func TestAntigravityPaneStatus(t *testing.T) {
+	frame := "────────────────\n>\n────────────────\n"
+	for _, tt := range []struct {
+		name, pane    string
+		busy, waiting bool
+	}{
+		{"idle", frame + "? for shortcuts    Gemini Flash\n\n", false, true},
+		{"busy", frame + "esc to cancel    Gemini Flash", true, false},
+		{"busy status row", frame + "Gemini Flash · (Esc to cancel)\nActive items: 1", true, false},
+		{"old busy footer", frame + "esc to cancel\n" + frame + "? for shortcuts", false, true},
+		{"old ready footer", frame + "? for shortcuts\n" + frame + "(Esc to cancel)", true, false},
+		{"multiline draft", "  ────────────\n  > first line\n\n    third line\n  ────────────\nGemini Flash · ? for shortcuts\nToast below the footer", false, true},
+		{"login menu", " Select login method:\n> 1. Google OAuth\n  2. Use a Google Cloud project", false, true},
+		{"trust menu", "Trust this folder?\nDo you trust the contents of this project?\n> Yes\n  No", false, true},
+		{"appearance menu", "Select a color scheme\n> Dark\n  Light", false, true},
+		{"rendering menu", "Select a rendering mode\n> Default\n  Alternate", false, true},
+		{"footer quoted in transcript", "? for shortcuts\n> A previous turn", false, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := NewSession("antigravity-status", t.TempDir())
+			s.Command = "agy"
+			if got := s.hasBusyIndicator(tt.pane); got != tt.busy {
+				t.Errorf("busy = %v, want %v", got, tt.busy)
+			}
+			if got := s.hasPromptIndicator(tt.pane); got != tt.waiting {
+				t.Errorf("waiting = %v, want %v", got, tt.waiting)
+			}
+		})
+	}
+}
+
+// A stale composer left above a person-facing menu must not read as ready:
+// typing the startup message there and pressing Enter could grant workspace
+// trust or pick a sign-in option.
+func TestAntigravityReadyRejectsMenuUnderStaleComposer(t *testing.T) {
+	frame := "────────────────\n>\n────────────────\n? for shortcuts\n"
+	for _, tt := range []struct {
+		name, pane string
+		ready      bool
+	}{
+		{"trust menu below a stale composer", frame + "Trust this folder?\n> Yes\n  No\n", false},
+		{"login menu below a stale composer", frame + "Select login method:\n> 1. Google OAuth\n  2. Use a Google Cloud project\n", false},
+		{"appearance menu below a stale composer", frame + "Select a color scheme\n> Dark\n  Light\n", false},
+		{"rendering menu below a stale composer", frame + "Select a rendering mode\n> Default\n  Alternate\n", false},
+		{"toast below the footer stays ready", frame + "Toast: settings saved\n", true},
+		{"status row below the footer stays ready", frame + "Gemini Flash · 12% context\n", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := NewPromptDetector("antigravity").HasPrompt(tt.pane); got != tt.ready {
+				t.Errorf("HasPrompt = %v, want %v", got, tt.ready)
+			}
+		})
+	}
+}
+
 func TestDetectToolFromCommand(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -635,9 +816,15 @@ func TestDetectToolFromCommand(t *testing.T) {
 	}{
 		{name: "claude", command: "claude", want: "claude"},
 		{name: "gemini", command: "gemini --yolo", want: "gemini"},
+		{name: "antigravity", command: "agy --model gemini-flash", want: "antigravity"},
+		{name: "antigravity absolute path", command: "/opt/bin/agy --conversation abc", want: "antigravity"},
+		{name: "antigravity not an argument", command: "echo agy", want: ""},
 		{name: "opencode", command: "open-code --continue", want: "opencode"},
 		{name: "codex", command: "codex --dangerously-bypass-approvals-and-sandbox", want: "codex"},
 		{name: "pi", command: "pi --model fast", want: "pi"},
+		{name: "omp", command: "omp --model sonnet", want: "omp"},
+		{name: "omp bare", command: "omp", want: "omp"},
+		{name: "omp no false match", command: "compass", want: ""},
 		{name: "cursor", command: "cursor agent", want: "cursor"},
 		{name: "standalone agent", command: "agent", want: "cursor"},
 		{name: "standalone agent flags", command: "agent --continue", want: "cursor"},
@@ -653,47 +840,6 @@ func TestDetectToolFromCommand(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := detectToolFromCommand(tt.command); got != tt.want {
 				t.Fatalf("detectToolFromCommand(%q) = %q, want %q", tt.command, got, tt.want)
-			}
-		})
-	}
-}
-
-func TestDetectToolFromContentClaudeRegression(t *testing.T) {
-	tests := []struct {
-		name    string
-		content string
-		want    string
-	}{
-		{
-			name: "path containing claude should stay shell",
-			content: `user@host:/Users/test/claude-deck$ 
-$ `,
-			want: "shell",
-		},
-		{
-			name: "claude banner detects claude",
-			content: `Welcome to Claude Code!
-Do you trust the files in this folder?`,
-			want: "claude",
-		},
-		{
-			name: "claude permission prompt detects claude",
-			content: `No, and tell Claude what to do differently
-Yes, allow once`,
-			want: "claude",
-		},
-		{
-			name: "pi prompt detects pi",
-			content: `Welcome to Pi CLI
-pi> `,
-			want: "pi",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := detectToolFromContent(tt.content); got != tt.want {
-				t.Fatalf("detectToolFromContent(%q) = %q, want %q", tt.name, got, tt.want)
 			}
 		})
 	}
@@ -1197,21 +1343,6 @@ func TestUserTypingInsideSession(t *testing.T) {
 		t.Fatalf("Step 6: Expected idle (acknowledged), got %s", status)
 	}
 	t.Log("User acknowledged, session idle (GRAY)")
-}
-
-// TestStatusStrings verifies the status string mapping
-func TestStatusStrings(t *testing.T) {
-	// These are the status strings returned by GetStatus()
-	validStatuses := map[string]string{
-		"active":   "GREEN - content changing",
-		"waiting":  "YELLOW - needs attention",
-		"idle":     "GRAY - acknowledged",
-		"inactive": "Session doesn't exist",
-	}
-
-	for status, description := range validStatuses {
-		t.Logf("Status '%s' = %s", status, description)
-	}
 }
 
 // TestReconnectSessionHasStateTracker verifies reconnected sessions work correctly
@@ -1968,23 +2099,12 @@ Thinking… (46s · 1234 tokens · esc to interrupt)
 	newNormalized := session.normalizeContent(contentAt46s)
 	newHash := session.hashContent(newNormalized)
 
-	// BUG: The hashes are different because time counter changed
-	hashesMatch := session.stateTracker.lastHash == newHash
-
-	t.Logf("Content at 45s hash: %s", session.stateTracker.lastHash[:16])
-	t.Logf("Content at 46s hash: %s", newHash[:16])
-	t.Logf("Hashes match: %v", hashesMatch)
-
-	// This test documents the BUG - hashes should match after normalization
-	// but currently they don't because we don't strip time counters
-	if !hashesMatch {
-		t.Log("BUG CONFIRMED: Dynamic time counter causes hash change")
-		t.Log("OLD normalized (last 100 chars):", truncateEnd(oldNormalized, 100))
-		t.Log("NEW normalized (last 100 chars):", truncateEnd(newNormalized, 100))
+	// The time counter ticking from 45s to 46s must not change the hash,
+	// or the status light flickers to GREEN every second.
+	if session.stateTracker.lastHash != newHash {
+		t.Fatalf("time counter tick changed the normalized hash\nold: %s\nnew: %s",
+			truncateEnd(oldNormalized, 100), truncateEnd(newNormalized, 100))
 	}
-
-	// The fix should make these hashes equal
-	// assert.True(t, hashesMatch, "After normalization, time counters should be stripped")
 }
 
 // TestNormalizeShouldStripTimeCounters verifies normalization strips dynamic content
@@ -2013,11 +2133,13 @@ func TestNormalizeShouldStripTimeCounters(t *testing.T) {
 			description: "Token counts should be stripped",
 		},
 		{
+			// Only the agent's status counter "(Ns · ... tokens)" is
+			// normalized. A duration elsewhere is pane content.
 			name:        "Standalone time",
 			content1:    "Last updated: 45s ago",
 			content2:    "Last updated: 46s ago",
-			shouldMatch: true,
-			description: "Standalone time indicators should be stripped",
+			shouldMatch: false,
+			description: "A duration outside the status counter is real content",
 		},
 		{
 			name:        "Actual content change - should NOT match",
@@ -2065,7 +2187,7 @@ func TestNormalizeShouldStripTimeCounters(t *testing.T) {
 			t.Logf("Hashes match: %v (expected: %v)", hashesMatch, tt.shouldMatch)
 
 			if tt.shouldMatch && !hashesMatch {
-				t.Logf("BUG: %s - hashes should match but don't", tt.description)
+				t.Errorf("%s - hashes should match but don't", tt.description)
 			}
 			if !tt.shouldMatch && hashesMatch {
 				t.Errorf("ERROR: %s - hashes should NOT match", tt.description)
@@ -2159,36 +2281,6 @@ func TestFlickeringScenarioEndToEnd(t *testing.T) {
 	}
 }
 
-// TestAcknowledgedShouldNotResetOnDynamicContent tests that acknowledged
-// flag should NOT be reset when only dynamic content changes
-func TestAcknowledgedShouldNotResetOnDynamicContent(t *testing.T) {
-	session := NewSession("ack-test", "/tmp")
-
-	// User has acknowledged (seen) this session
-	session.stateTracker = &StateTracker{
-		lastHash:       "hash1",
-		lastChangeTime: time.Now().Add(-10 * time.Second),
-		acknowledged:   true, // User has seen this
-	}
-
-	// Current behavior: ANY hash change resets acknowledged
-	// This is problematic because time counters cause hash changes
-
-	// Simulate time counter change
-	newContent := "Some content (46s · 100 tokens)"
-	_ = newContent // Would be used in actual GetStatus
-
-	// Document the current behavior (BUG):
-	// - If hash changes, acknowledged is set to false
-	// - This means dynamic content causes status to cycle:
-	//   IDLE (gray) → ACTIVE (green) → WAITING (yellow)
-
-	t.Log("Current behavior: acknowledged resets on ANY content change")
-	t.Log("Desired behavior: acknowledged should only reset on MEANINGFUL content changes")
-	t.Log("Option 1: Strip dynamic content from hash calculation")
-	t.Log("Option 2: Don't reset acknowledged if only dynamic content changed")
-}
-
 // truncateEnd returns the last n characters of a string
 func truncateEnd(s string, n int) string {
 	if len(s) <= n {
@@ -2219,23 +2311,6 @@ func TestGetWindowActivity(t *testing.T) {
 	now := time.Now().Unix()
 	assert.True(t, ts > now-60, "timestamp should be recent")
 	assert.True(t, ts <= now+1, "timestamp should not be in the future")
-}
-
-// TestIsSustainedActivity verifies spike detection logic
-func TestIsSustainedActivity(t *testing.T) {
-	skipIfNoTmuxServer(t)
-	sess := NewSession("sustained-test", t.TempDir())
-	err := sess.Start("")
-	assert.NoError(t, err)
-	defer func() { _ = sess.Kill() }()
-	time.Sleep(100 * time.Millisecond)
-
-	// Without continuous output, should return false (spike)
-	// This is an integration test - we can't guarantee the result
-	// but we can verify the method doesn't error/panic
-	result := sess.isSustainedActivity()
-	t.Logf("isSustainedActivity result: %v", result)
-	// Idle session should NOT show sustained activity (status bar updates are spikes)
 }
 
 // TestSpikeDetectionWindowStaysGreen verifies that during spike detection window,
@@ -2498,28 +2573,28 @@ func TestSession_MouseMode_EnableMouseMode_Disabled_Integration(t *testing.T) {
 }
 
 // TestSession_MultiClientSizePolicy_Integration verifies that on session
-// creation agent-deck pins window-size=largest (session option) and
-// aggressive-resize=on (window option). This is the fix for the dots-in-
-// window symptom that arose when web's xterm.js control client and a native
-// `tmux attach` client had different geometries — see tmux issue #2594.
+// creation agent-deck installs window-size=latest and aggressive-resize=on
+// on the window (both are window options). The window follows the client
+// that most recently attached, typed or resized, so two people on one
+// session each see it full-size while using it (sharedview.go).
 func TestSession_MultiClientSizePolicy_Integration(t *testing.T) {
-	if os.Getenv("AGENTDECK_TEST_PROFILE") == "" {
-		t.Skip("Skipping tmux integration test - no test profile")
-	}
+	skipIfNoTmuxBinary(t)
 
 	s := NewSession("test-size-policy", t.TempDir())
 	s.InstanceID = "test-instance-size-policy"
+	s.SocketName = fmt.Sprintf("ad-size-policy-%d", time.Now().UnixNano())
+	t.Cleanup(func() { _ = exec.Command("tmux", "-L", s.SocketName, "kill-server").Run() })
 
 	err := s.Start("sleep 3600")
 	require.NoError(t, err)
 	defer func() { _ = s.Kill() }()
 
-	winSize, err := exec.Command("tmux", "show-options", "-t", s.Name, "-A", "-v", "window-size").Output()
+	winSize, err := s.tmuxCmd("show-options", "-w", "-t", s.Name+":0", "-A", "-v", "window-size").Output()
 	require.NoError(t, err)
-	assert.Equal(t, "largest", strings.TrimSpace(string(winSize)),
-		"new sessions must pin window-size=largest so a smaller client cannot drag the window down (tmux #2594)")
+	assert.Equal(t, "latest", strings.TrimSpace(string(winSize)),
+		"new sessions must install window-size=latest so the window follows the client using it")
 
-	aggResize, err := exec.Command("tmux", "show-options", "-w", "-t", s.Name+":0", "-A", "-v", "aggressive-resize").Output()
+	aggResize, err := s.tmuxCmd("show-options", "-w", "-t", s.Name+":0", "-A", "-v", "aggressive-resize").Output()
 	require.NoError(t, err)
 	assert.Equal(t, "on", strings.TrimSpace(string(aggResize)),
 		"new sessions must enable aggressive-resize so windows only resize when actively viewed")
@@ -2553,49 +2628,6 @@ func TestSession_SetsUpActivityMonitoring(t *testing.T) {
 // Notification Bar tmux Helper Functions Tests (Task 2)
 // =============================================================================
 
-func TestSetStatusLeft(t *testing.T) {
-	skipIfNoTmuxServer(t)
-
-	// Create a test session
-	sessionName := "agentdeck_test_notification_" + fmt.Sprintf("%d", time.Now().UnixNano())
-	cmd := exec.Command("tmux", "new-session", "-d", "-s", sessionName)
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("Failed to create test session: %v", err)
-	}
-	defer func() {
-		_ = exec.Command("tmux", "kill-session", "-t", sessionName).Run()
-	}()
-
-	// Test setting status-left
-	err := SetStatusLeft(sessionName, "⚡ [1] test")
-	assert.NoError(t, err)
-
-	// Verify it was set
-	out, err := exec.Command("tmux", "show-option", "-t", sessionName, "-v", "status-left").Output()
-	assert.NoError(t, err)
-	assert.Contains(t, string(out), "⚡ [1] test")
-}
-
-func TestClearStatusLeft(t *testing.T) {
-	skipIfNoTmuxServer(t)
-
-	sessionName := "agentdeck_test_notification_" + fmt.Sprintf("%d", time.Now().UnixNano())
-	cmd := exec.Command("tmux", "new-session", "-d", "-s", sessionName)
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("Failed to create test session: %v", err)
-	}
-	defer func() {
-		_ = exec.Command("tmux", "kill-session", "-t", sessionName).Run()
-	}()
-
-	// Set then clear
-	err := SetStatusLeft(sessionName, "⚡ [1] test")
-	assert.NoError(t, err)
-
-	err = ClearStatusLeft(sessionName)
-	assert.NoError(t, err)
-}
-
 func TestBindUnbindKey(t *testing.T) {
 	skipIfNoTmuxServer(t)
 
@@ -2612,22 +2644,6 @@ func TestBindUnbindKey(t *testing.T) {
 	// Unbind it
 	err = UnbindKey("9")
 	assert.NoError(t, err)
-}
-
-func TestGetActiveSession(t *testing.T) {
-	if _, err := exec.LookPath("tmux"); err != nil {
-		t.Skip("tmux not available")
-	}
-
-	// GetActiveSession returns the current client session
-	// This may fail if not running inside tmux, which is expected
-	session, err := GetActiveSession()
-	if err != nil {
-		// Not running inside tmux is expected in test environment
-		t.Logf("GetActiveSession error (expected if not in tmux): %v", err)
-	} else {
-		t.Logf("Active session: %s", session)
-	}
 }
 
 // --- splitIntoChunks tests ---
@@ -2714,11 +2730,11 @@ func TestSplitIntoChunks_SplitsAtNewlineBoundary(t *testing.T) {
 
 func TestParseWindowCacheFromListWindows(t *testing.T) {
 	// Simulate list-windows output with extended format (tmuxFieldSep-delimited,
-	// session_name | window_activity | window_index | window_name).
+	// session_name | window_activity | window_index | window_id | window_name).
 	lines := []string{
-		tmuxFmt("agentdeck_proj_abc12345", "1704067200", "0", "main"),
-		tmuxFmt("agentdeck_proj_abc12345", "1704067300", "1", "tests"),
-		tmuxFmt("agentdeck_other_def67890", "1704067100", "0", "bash"),
+		tmuxFmt("agentdeck_proj_abc12345", "1704067200", "0", "@3", "main"),
+		tmuxFmt("agentdeck_proj_abc12345", "1704067300", "1", "@7", "tests"),
+		tmuxFmt("agentdeck_other_def67890", "1704067100", "0", "@5", "bash"),
 	}
 
 	sessionCache, windowCache := parseListWindowsOutput(strings.Join(lines, "\n"))
@@ -2730,7 +2746,9 @@ func TestParseWindowCacheFromListWindows(t *testing.T) {
 	// Window cache: per-window entries
 	assert.Len(t, windowCache["agentdeck_proj_abc12345"], 2)
 	assert.Equal(t, "main", windowCache["agentdeck_proj_abc12345"][0].Name)
+	assert.Equal(t, "@3", windowCache["agentdeck_proj_abc12345"][0].ID)
 	assert.Equal(t, 1, windowCache["agentdeck_proj_abc12345"][1].Index)
+	assert.Equal(t, "@7", windowCache["agentdeck_proj_abc12345"][1].ID)
 	assert.Len(t, windowCache["agentdeck_other_def67890"], 1)
 }
 
@@ -3099,7 +3117,7 @@ func TestStartCommandSpec_UserScope(t *testing.T) {
 	require.GreaterOrEqual(t, len(args), 8)
 	assert.Equal(t, []string{"--user", "--scope", "--quiet", "--collect", "--unit"}, args[:5])
 	assert.Equal(t, "agentdeck-tmux-agentdeck-test-session-1234abcd", args[5])
-	assert.Equal(t, []string{"tmux", "-u", "new-session", "-d", "-s", "agentdeck_test-session_1234abcd", "-c", "/tmp/project",
+	assert.Equal(t, []string{"--property=KillMode=none", "tmux", "-u", "new-session", "-d", "-s", "agentdeck_test-session_1234abcd", "-c", "/tmp/project",
 		"-x", "173", "-y", "41"}, args[6:])
 }
 
@@ -3164,10 +3182,11 @@ func TestStartCommandSpec_InitialProcess_WrapsBashRegardlessOfContent(t *testing
 			require.Equal(t, "bash", args[len(args)-3],
 				"command must be exec'd under bash for fish/zsh/bash compatibility")
 			require.Equal(t, "-c", args[len(args)-2])
-			// The command token is passed VERBATIM — no shell-quote escaping,
-			// because it is a distinct argv element, not embedded in a string.
-			require.Equal(t, tc.cmd, args[len(args)-1],
-				"command token must be the original command verbatim; got: %s", args[len(args)-1])
+			// #2214: the command token is prefixed with a `cd -- workDir &&` so
+			// the pane's own process asserts its directory instead of trusting
+			// tmux's -c alone; the original command still follows verbatim.
+			require.Equal(t, cwdAssertCommand("/tmp/project", tc.cmd), args[len(args)-1],
+				"command token must be cd-asserted then the original command verbatim; got: %s", args[len(args)-1])
 		})
 	}
 }
@@ -3281,7 +3300,8 @@ func TestStartCommandSpec_DoesNotDoubleWrapBashC(t *testing.T) {
 	cmd := `bash -c 'stty susp undef; docker exec -it agent-deck-test bash -c '\''export COLORFGBG='\''\''\''15;0'\''\''\'' && opencode -s ses_abc'\'''`
 	_, args := s.startCommandSpec("/tmp", cmd)
 	require.NotEmpty(t, args)
-	require.Equal(t, cmd, args[len(args)-1])
+	// #2214: cd-asserted so the pane's process never depends on the server's cwd.
+	require.Equal(t, cwdAssertCommand("/tmp", cmd), args[len(args)-1])
 }
 
 func TestStartCommandSpec_WrapsNonBashCommands(t *testing.T) {
@@ -3297,13 +3317,15 @@ func TestStartCommandSpec_WrapsNonBashCommands(t *testing.T) {
 	// #1567/#1580: bash -c COMMAND as three trailing argv tokens.
 	require.Equal(t, "bash", args[len(args)-3])
 	require.Equal(t, "-c", args[len(args)-2])
-	require.Equal(t, cmd, args[len(args)-1])
+	// #2214: cd-asserted so the pane's process never depends on the server's cwd.
+	require.Equal(t, cwdAssertCommand("/tmp", cmd), args[len(args)-1])
 }
 
 func TestResolvedAgentDeckTheme_COLORFGBG(t *testing.T) {
-	// Use temp HOME with no config so we fall through to auto-detection.
+	// theme = "system" is the explicit opt-in to auto-detection.
 	tempDir := t.TempDir()
 	t.Setenv("HOME", tempDir)
+	writeThemeConfig(t, tempDir, "system")
 
 	tests := []struct {
 		name      string
@@ -3325,6 +3347,57 @@ func TestResolvedAgentDeckTheme_COLORFGBG(t *testing.T) {
 			assert.Equal(t, tt.want, got, "COLORFGBG=%q", tt.colorfgbg)
 		})
 	}
+}
+
+func writeThemeConfig(t *testing.T, home, body string) {
+	t.Helper()
+	dir := filepath.Join(home, ".agent-deck")
+	require.NoError(t, os.MkdirAll(dir, 0700))
+	content := ""
+	if body != "" {
+		content = "theme = \"" + body + "\"\n"
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.toml"), []byte(content), 0600))
+}
+
+// A fresh install has no theme key. The host's appearance (macOS light mode,
+// or a light COLORFGBG) must never become a forced window background, since the
+// attaching terminal (e.g. over ssh) may be dark.
+func TestCurrentTmuxThemeStyle_UnsetThemeSetsNoWindowBackground(t *testing.T) {
+	for _, tc := range []struct{ name, cfg, fgbg string }{
+		{"no config file", "-", ""},
+		{"empty config", "", ""},
+		{"empty config, light COLORFGBG", "", "0;15"},
+		{"no config file, light COLORFGBG", "-", "0;15"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("COLORFGBG", tc.fgbg)
+			if tc.cfg != "-" {
+				writeThemeConfig(t, home, tc.cfg)
+			}
+			st := currentTmuxThemeStyle()
+			assert.Empty(t, st.windowStyle)
+			assert.Empty(t, st.windowActiveStyle)
+		})
+	}
+}
+
+func TestCurrentTmuxThemeStyle_ExplicitThemesUnchanged(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("COLORFGBG", "")
+
+	writeThemeConfig(t, home, "light")
+	st := currentTmuxThemeStyle()
+	assert.Equal(t, "bg=#f9f9f9", st.windowStyle)
+	assert.Equal(t, "bg=#f9f9f9", st.windowActiveStyle)
+
+	writeThemeConfig(t, home, "dark")
+	st = currentTmuxThemeStyle()
+	assert.Equal(t, "default", st.windowStyle)
+	assert.Equal(t, "default", st.windowActiveStyle)
 }
 
 func TestResolvedAgentDeckTheme_ExplicitConfigOverridesCOLORFGBG(t *testing.T) {
@@ -3366,9 +3439,16 @@ func TestKillSessionsWithEnvValue(t *testing.T) {
 	assert.Error(t, exec.Command("tmux", "has-session", "-t", sess2).Run(), "duplicate session should have been killed")
 }
 
+// An empty id must never match: a session whose variable is set but empty
+// (or a caller that has no id yet) would otherwise be killed as a "duplicate".
 func TestKillSessionsWithEnvValue_EmptyID(t *testing.T) {
-	// Should be a no-op when envValue is empty
-	KillSessionsWithEnvValue("CLAUDE_SESSION_ID", "", "anything")
+	sess := createTestSessionStrict(t, "dedup-emptyid")
+	require.NoError(t, exec.Command("tmux", "set-environment", "-t", sess, "CLAUDE_SESSION_ID", "").Run())
+
+	KillSessionsWithEnvValue("CLAUDE_SESSION_ID", "", "")
+
+	assert.NoError(t, exec.Command("tmux", "has-session", "-t", sess).Run(),
+		"an empty id killed a session whose CLAUDE_SESSION_ID is empty")
 }
 
 func TestKillSessionsWithEnvValue_NoMatch(t *testing.T) {
@@ -3455,4 +3535,29 @@ func TestGatedTmuxKeyOptionArgs(t *testing.T) {
 	if len(all) != 0 {
 		t.Errorf("expected no forced args when all keys overridden, got: %s", joined(all))
 	}
+}
+
+// The duplicate sweep must not kill a session stamped with another profile
+// even when it shares the tool-session or instance id (#3270). A duplicate in
+// the keeper's own profile (or an unstamped legacy one) still dies.
+func TestKillSessionsWithEnvValue_KeepsOtherProfiles(t *testing.T) {
+	keep := createTestSessionStrict(t, "prof-keep")
+	foreign := createTestSessionStrict(t, "prof-foreign")
+	same := createTestSessionStrict(t, "prof-same")
+	legacy := createTestSessionStrict(t, "prof-legacy")
+
+	id := "test-prof-" + generateShortID()
+	for name, profile := range map[string]string{keep: "personal", foreign: "work", same: "personal", legacy: ""} {
+		require.NoError(t, exec.Command("tmux", "set-environment", "-t", name, "CLAUDE_SESSION_ID", id).Run())
+		if profile != "" {
+			require.NoError(t, exec.Command("tmux", "set-environment", "-t", name, "AGENTDECK_PROFILE", profile).Run())
+		}
+	}
+
+	KillSessionsWithEnvValue("CLAUDE_SESSION_ID", id, keep)
+
+	assert.NoError(t, exec.Command("tmux", "has-session", "-t", foreign).Run(), "another profile's session must survive")
+	assert.NoError(t, exec.Command("tmux", "has-session", "-t", keep).Run(), "kept session must survive")
+	assert.Error(t, exec.Command("tmux", "has-session", "-t", same).Run(), "same-profile duplicate should be killed")
+	assert.Error(t, exec.Command("tmux", "has-session", "-t", legacy).Run(), "unstamped duplicate should be killed")
 }

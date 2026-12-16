@@ -19,8 +19,6 @@ const (
 	SourceGroup PathSource = "group"
 	// SourceZoxide is a hit from the zoxide frecency database.
 	SourceZoxide PathSource = "zoxide"
-	// SourceLiteral is a path the user typed verbatim (added by the caller).
-	SourceLiteral PathSource = "literal"
 )
 
 // PathCandidate is a single ranked suggestion for a new session's project path.
@@ -119,7 +117,7 @@ func PathSuggest(in PathSuggestInput) []PathCandidate {
 		if p == "" {
 			continue
 		}
-		at := inst.LastAccessedAt
+		at := inst.GetLastAccessedAtThreadSafe()
 		if at.IsZero() {
 			at = inst.CreatedAt
 		}

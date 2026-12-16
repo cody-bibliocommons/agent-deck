@@ -149,30 +149,6 @@ func TestDisableKittyKeyboard(t *testing.T) {
 	}
 }
 
-// TestEnableKittyKeyboard tests that EnableKittyKeyboard pushes mode 1.
-func TestEnableKittyKeyboard(t *testing.T) {
-	var buf bytes.Buffer
-	EnableKittyKeyboard(&buf)
-	got := buf.String()
-	want := "\x1b[>1u"
-	if got != want {
-		t.Errorf("EnableKittyKeyboard wrote %q, want %q", got, want)
-	}
-}
-
-// TestKittyKeyboardPushPopBalance verifies that EnableKittyKeyboard (push mode 1)
-// followed by DisableKittyKeyboard (pop) produces balanced escape sequences.
-func TestKittyKeyboardPushPopBalance(t *testing.T) {
-	var buf bytes.Buffer
-	EnableKittyKeyboard(&buf)
-	DisableKittyKeyboard(&buf)
-	got := buf.String()
-	want := "\x1b[>1u\x1b[<u"
-	if got != want {
-		t.Errorf("push+pop sequence = %q, want %q", got, want)
-	}
-}
-
 // TestRestoreKittyKeyboard tests that RestoreKittyKeyboard writes the correct escape sequence.
 func TestRestoreKittyKeyboard(t *testing.T) {
 	var buf bytes.Buffer
@@ -599,6 +575,30 @@ func TestCSIuReaderDropsTerminalRepliesDuringQuarantine(t *testing.T) {
 	}
 }
 
+func TestCSIuReaderReplyBudgetResetsForNextQuarantine(t *testing.T) {
+	t.Cleanup(termreply.Clear)
+	termreply.Clear()
+	r := newCSIuReader(nil)
+	reply := []byte("\x1b[?61;4c")
+
+	termreply.QuarantineFor(time.Second)
+	if got := r.consume(reply, false); !bytes.Equal(got, reply) {
+		t.Fatalf("first window reply = %q, want %q", got, reply)
+	}
+	if got := r.consume(reply, false); len(got) != 0 {
+		t.Fatalf("duplicate in first window = %q, want dropped", got)
+	}
+
+	termreply.Clear()
+	termreply.QuarantineFor(time.Second)
+	if got := r.consume(reply, false); !bytes.Equal(got, reply) {
+		t.Fatalf("second window reply = %q, want %q", got, reply)
+	}
+	if got := r.consume(reply, false); len(got) != 0 {
+		t.Fatalf("duplicate in second window = %q, want dropped", got)
+	}
+}
+
 func TestCSIuReaderDropsSplitTerminalRepliesDuringQuarantine(t *testing.T) {
 	t.Cleanup(termreply.Clear)
 	termreply.QuarantineFor(time.Second)
@@ -699,31 +699,6 @@ func TestCSIuReader_Underscore(t *testing.T) {
 	}
 	if string(out) != "_" {
 		t.Errorf("CSIuReader translated %q to %q, want %q", input, string(out), "_")
-	}
-}
-
-// TestRestoreLegacyKeyboardCmd verifies that the helper returned by
-// RestoreLegacyKeyboardCmd writes the Kitty pop sequence to the supplied
-// writer and returns a no-op message. This is a regression guard for the
-// tmux re-enter fix from PR #613: if a future refactor drops the
-// DisableKittyKeyboard call from the Update handler, the integration test
-// below fails; if a refactor changes the escape sequence, this test fails.
-func TestRestoreLegacyKeyboardCmd(t *testing.T) {
-	var buf bytes.Buffer
-	cmd := RestoreLegacyKeyboardCmd(&buf)
-	if cmd == nil {
-		t.Fatal("RestoreLegacyKeyboardCmd returned nil")
-	}
-
-	msg := cmd()
-	if msg != nil {
-		t.Errorf("cmd() returned non-nil msg: %v (want nil so the batch step is a side-effect-only no-op)", msg)
-	}
-
-	got := buf.String()
-	want := "\x1b[<u"
-	if got != want {
-		t.Errorf("cmd() wrote %q to writer, want %q (Kitty pop sequence)", got, want)
 	}
 }
 
@@ -894,5 +869,19 @@ func TestCSIuReader_DoubleEsc_PollTimeout_BothFlushed(t *testing.T) {
 	n, _ = r.Read(buf)
 	if n != 1 || buf[0] != 0x1b {
 		t.Fatalf("second ESC: got %q (n=%d)", buf[:n], n)
+	}
+}
+
+// Default (extended-keys on/absent) must stay byte-identical to main; with it
+// off, the attach-return restore also resets xterm modifyOtherKeys (N3).
+func TestRestoreLegacyKeyboardExtendedKeysOff(t *testing.T) {
+	var on, off bytes.Buffer
+	restoreLegacyKeyboard(&on, false)
+	restoreLegacyKeyboard(&off, true)
+	if on.String() != "\x1b[<u" {
+		t.Errorf("default restore wrote %q, want exactly %q", on.String(), "\x1b[<u")
+	}
+	if want := "\x1b[<u\x1b[>4;0m"; off.String() != want {
+		t.Errorf("extended-keys=off restore wrote %q, want %q", off.String(), want)
 	}
 }

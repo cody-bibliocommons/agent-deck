@@ -11,8 +11,17 @@ import (
 	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/logging"
+	"github.com/asheshgoplani/agent-deck/internal/menudata"
 	"github.com/gorilla/websocket"
 )
+
+// tmuxSessionNotFoundHint is the banner text the web terminal shows when the
+// session has no tmux session (never started, stopped, or killed). It names
+// the controls the banner and the work head really have, on desktop and on
+// phones: the banner's own "Restart session" button and the Restart button
+// above the terminal. (It used to send users to a sidebar icon phones do not
+// have and to the `r` key, which renames.)
+const tmuxSessionNotFoundHint = "The tmux session for this entry is not running. Use Restart session below, or Restart above the terminal, to start a fresh tmux session."
 
 type wsClientMessage struct {
 	Type string `json:"type"`
@@ -84,16 +93,33 @@ func (s *Server) handleSessionWS(w http.ResponseWriter, r *http.Request) {
 	// CRLF/control-char id can't forge fake log lines (go/log-injection).
 	logSessionID := logging.SanitizeValue(sessionID)
 
-	snapshot, err := s.menuData.LoadMenuSnapshot()
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to load session data")
-		return
+	// Resolve the session from the cached snapshot first. LoadMenuSnapshot
+	// can hold the menu-data lock for a full inline refresh (seconds on a
+	// busy host with many sessions), and the terminal open only needs the
+	// tmux target. Unknown ids are read from storage without that refresh,
+	// so new sessions and the 404 path do not wait for it either (#2663).
+	var (
+		menuSession *MenuSession
+		profile     string
+		err         error
+	)
+	if cached, ok := s.menuData.(interface{ CachedMenuSnapshot() *MenuSnapshot }); ok {
+		snapshot := cached.CachedMenuSnapshot()
+		if menuSession = snapshot.SessionByID(sessionID); menuSession != nil {
+			profile = snapshot.Profile
+		}
 	}
-
-	menuSession, found := snapshotSessionByID(snapshot, sessionID)
-	if !found {
-		writeAPIError(w, http.StatusNotFound, "NOT_FOUND", "session not found")
-		return
+	fromCache := menuSession != nil
+	if !fromCache {
+		menuSession, profile, err = menudata.ResolveMenuSession(s.menuData, sessionID)
+		if err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to load session data")
+			return
+		}
+		if menuSession == nil {
+			writeAPIError(w, http.StatusNotFound, "NOT_FOUND", "session not found")
+			return
+		}
 	}
 
 	conn, err := wsUpgrader.Upgrade(w, r, nil)
@@ -106,9 +132,9 @@ func (s *Server) handleSessionWS(w http.ResponseWriter, r *http.Request) {
 	// actually runs. Without this, an idle session whose client vanished
 	// (network drop, mobile app killed) leaves the read loop below blocked
 	// forever in ReadMessage, so `defer bridge.Close()` never fires and the
-	// tmux attach client leaks. Under `window-size largest` a single leaked
-	// wide client then pins the shared window geometry for every other viewer
-	// — the symptom being a phone terminal that stops wrapping to its screen.
+	// tmux attach client leaks. Because attached clients participate in window
+	// sizing, a leaked client can then distort the shared geometry for every
+	// other viewer — for example, a phone terminal may stop wrapping correctly.
 	// We send protocol-level pings and require a pong within pongWait; both
 	// browsers and URLSessionWebSocketTask answer pings automatically.
 	pongWait, pingPeriod := wsPongWait, wsPingPeriod
@@ -144,7 +170,7 @@ func (s *Server) handleSessionWS(w http.ResponseWriter, r *http.Request) {
 		Type:      "status",
 		Event:     "connected",
 		SessionID: sessionID,
-		Profile:   snapshot.Profile,
+		Profile:   profile,
 		ReadOnly:  s.cfg.ReadOnly,
 		Time:      time.Now().UTC(),
 	})
@@ -157,7 +183,24 @@ func (s *Server) handleSessionWS(w http.ResponseWriter, r *http.Request) {
 
 	var bridge *tmuxPTYBridge
 	if menuSession.TmuxSession != "" {
-		bridge, err = newTmuxPTYBridge(menuSession.TmuxSession, menuSession.TmuxSocketName, sessionID, writer)
+		attach := attachTmuxPTYBridge
+		if r.URL.Query().Get("ignore-size") == "1" {
+			attach = attachSizeIgnoringTmuxPTYBridge
+		}
+		bridge, err = attach(menuSession.TmuxSession, menuSession.TmuxSocketName, sessionID, writer)
+		if err != nil && fromCache && errors.Is(err, ErrTmuxSessionNotFound) {
+			// The cached snapshot can name a tmux session that was replaced
+			// since it was published (restart/start recreate the tmux session
+			// under a new name, possibly from the CLI or TUI). Re-resolve
+			// from storage and retry once if the target changed.
+			freshSession, _, loadErr := menudata.ResolveMenuSession(s.menuData, sessionID)
+			if loadErr == nil && freshSession != nil && freshSession.TmuxSession != "" &&
+				(freshSession.TmuxSession != menuSession.TmuxSession ||
+					freshSession.TmuxSocketName != menuSession.TmuxSocketName) {
+				menuSession = freshSession
+				bridge, err = attach(menuSession.TmuxSession, menuSession.TmuxSocketName, sessionID, writer)
+			}
+		}
 		if err != nil {
 			logging.ForComponent(logging.CompWeb).Error("terminal_attach_failed",
 				slog.String("session_id", logSessionID),
@@ -172,7 +215,7 @@ func (s *Server) handleSessionWS(w http.ResponseWriter, r *http.Request) {
 			if errors.Is(err, ErrTmuxSessionNotFound) {
 				code = "TMUX_SESSION_NOT_FOUND"
 				message = "tmux session is not available"
-				hint = "The tmux session for this entry no longer exists. Restart it from the sidebar (Restart icon, or press 'r' with the row focused) to create a fresh tmux session."
+				hint = tmuxSessionNotFoundHint
 			}
 			_ = writer.WriteJSON(wsServerMessage{
 				Type:      "error",
@@ -303,19 +346,4 @@ func (s *Server) handleSessionWS(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 	}
-}
-
-func snapshotSessionByID(snapshot *MenuSnapshot, sessionID string) (*MenuSession, bool) {
-	if snapshot == nil {
-		return nil, false
-	}
-	for _, item := range snapshot.Items {
-		if item.Type != MenuItemTypeSession || item.Session == nil {
-			continue
-		}
-		if item.Session.ID == sessionID {
-			return item.Session, true
-		}
-	}
-	return nil, false
 }

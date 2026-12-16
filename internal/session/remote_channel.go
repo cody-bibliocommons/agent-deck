@@ -2,6 +2,7 @@ package session
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/asheshgoplani/agent-deck/internal/sshcontrol"
+	"github.com/asheshgoplani/agent-deck/internal/termtext"
 )
 
 // RemoteChannel is the local end of one persistent ssh session per remote
@@ -27,15 +31,16 @@ type RemoteChannel struct {
 	// identity is host, profile and binary path of the remote this channel
 	// was dialled for. A config edit that re-points the name at another host
 	// gets a fresh channel instead of requests to the old one.
-	identity string
-	dial     func(ctx context.Context) (io.WriteCloser, io.Reader, func(), error)
-	events   *remoteChangeMailbox
-	mu       sync.Mutex
-	stdin    io.WriteCloser
-	closeFn  func()
-	pending  map[int64]chan remoteChannelReply
-	nextID   atomic.Int64
-	up       atomic.Bool
+	identity   string
+	dial       func(ctx context.Context) (io.WriteCloser, io.Reader, func(), error)
+	events     *remoteChangeMailbox
+	mu         sync.Mutex
+	stdin      io.WriteCloser
+	closeFn    func()
+	dialCancel context.CancelFunc
+	pending    map[int64]chan remoteChannelReply
+	nextID     atomic.Int64
+	up         atomic.Bool
 	// gen counts transports. markDown only tears down the transport it was
 	// called for, so a reader or ping loop of an old transport can never
 	// kill the one dialled after it.
@@ -55,6 +60,12 @@ type RemoteChannel struct {
 	// pane watching): the caller then polls the preview as before.
 	watching         string
 	watchUnsupported bool
+	// bare is set while the agent of the current transport acknowledged
+	// {"feed":"bare"}: its "changed" events carry no listings, and the
+	// receiver answers each with a fetch, which SyncSessions makes a delta.
+	// An agent that predates the feed refuses it and keeps pushing listings.
+	// Reset when the transport drops: the next agent is asked again.
+	bare bool
 	// timeouts counts requests in a row that got no reply before their
 	// deadline; lastRead is when the agent last said anything. Together
 	// they detect a half-open link (#5): writes into a dead ssh session
@@ -108,7 +119,14 @@ type remoteChannelRequest struct {
 	// Cancel tells the agent to kill request ID's subprocess (no reply
 	// follows); sent when a request's context ends before its reply.
 	Cancel bool `json:"cancel,omitempty"`
+	// Feed "bare" asks the agent to send later "changed" events without
+	// the listings (remoteChannelFeedBare).
+	Feed string `json:"feed,omitempty"`
 }
+
+// remoteChannelFeedBare is the feed a new client asks for right after the
+// agent's ready line.
+const remoteChannelFeedBare = "bare"
 
 type remoteChannelReply struct {
 	ID       int64  `json:"id,omitempty"`
@@ -183,6 +201,16 @@ var ErrRemoteInterrupted = errChannelInterrupted
 // outcome as unknown and refetch rather than retry or revert.
 func IsRemoteInterrupted(err error) bool {
 	return errors.Is(err, errChannelInterrupted)
+}
+
+// IsRemoteTimedOut reports whether a remote action failed only because the
+// local deadline expired. That is ambiguous, not a failure: Run never ends a
+// mutating verb remotely at the deadline ("Only a read may be ended remotely
+// at the deadline", ssh.go), so the command may have run on the host already.
+// A caller that treats it as a failure reports "failed to delete" for a delete
+// that is still in flight there.
+func IsRemoteTimedOut(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded)
 }
 
 // remoteChangeMailbox is the fan-in for pushed events (#14). It keeps the
@@ -331,11 +359,27 @@ func RemoteChannelFor(name string) *RemoteChannel {
 	return remoteChannels[name]
 }
 
-// remoteChannelsEnabled lets AGENT_DECK_REMOTE_CHANNEL=0 turn the channel off
-// (every command then runs as its own ssh exec, the pre-#2174 behaviour).
+// remoteChannelsAllowed is set by long-lived processes (the TUI and the web
+// server) through EnableRemoteChannels. A one-shot CLI command leaves it
+// unset: it exits right after its request, so a channel dialled in the
+// background only costs a second ssh session and a remote agent process that
+// never serves anything (#2481).
+var remoteChannelsAllowed atomic.Bool
+
+// EnableRemoteChannels lets this process keep one persistent channel per
+// remote. Call it once from a process that lives long enough to reuse it.
+func EnableRemoteChannels() { remoteChannelsAllowed.Store(true) }
+
+// remoteChannelsEnabled reports whether commands may use the channel.
+// AGENT_DECK_REMOTE_CHANNEL=1 forces it on and any other non-empty value
+// turns it off (every command then runs as its own ssh exec, the pre-#2174
+// behaviour); unset, it follows EnableRemoteChannels.
 func remoteChannelsEnabled() bool {
 	v := strings.TrimSpace(os.Getenv("AGENT_DECK_REMOTE_CHANNEL"))
-	return v == "" || v == "1" || strings.EqualFold(v, "true")
+	if v == "" {
+		return remoteChannelsAllowed.Load()
+	}
+	return v == "1" || strings.EqualFold(v, "true")
 }
 
 // remoteIdentity is the part of a remote's config a channel is bound to.
@@ -409,6 +453,14 @@ func ReconcileRemoteChannels(config map[string]RemoteConfig) {
 	}
 }
 
+// ownedChannelSSH includes transports still waiting for their ready frame, before
+// the channel has installed its close callback. Only these client processes are
+// ours; shared ControlPersist masters keep their SSH-managed idle lifetime.
+var ownedChannelSSH = struct {
+	sync.Mutex
+	close map[*exec.Cmd]func()
+}{close: make(map[*exec.Cmd]func())}
+
 // CloseRemoteChannels closes every channel (TUI shutdown), which ends each
 // remote's agent process instead of leaving it to sshd's keepalive.
 func CloseRemoteChannels() {
@@ -417,6 +469,18 @@ func CloseRemoteChannels() {
 	for name, ch := range remoteChannels {
 		ch.Close()
 		delete(remoteChannels, name)
+	}
+	// Every channel context is cancelled before taking the process registry lock.
+	// A dial either registered its process already, or observes cancellation
+	// before starting it. Signal all registered clients before returning to Quit.
+	ownedChannelSSH.Lock()
+	closers := make([]func(), 0, len(ownedChannelSSH.close))
+	for _, closeFn := range ownedChannelSSH.close {
+		closers = append(closers, closeFn)
+	}
+	ownedChannelSSH.Unlock()
+	for _, closeFn := range closers {
+		closeFn()
 	}
 }
 
@@ -427,10 +491,14 @@ func (r *SSHRunner) dialRemoteAgent(ctx context.Context) (io.WriteCloser, io.Rea
 	if err := ValidateSSHHost(r.Host); err != nil {
 		return nil, nil, nil, err
 	}
-	_ = os.MkdirAll(sshControlDir, 0700)
 	// A stale ControlMaster socket would hang this dial forever (#1421),
 	// which the hello timeout would then read as a slow remote.
-	CleanStaleSSHSockets()
+	if r.cleanChannelSocketsFn != nil {
+		r.cleanChannelSocketsFn()
+	} else {
+		_ = sshcontrol.Dir()
+		CleanStaleSSHSockets()
+	}
 	// Same argv construction as every other ssh exec in this file (host
 	// validated above, options fixed, remote command shell-quoted).
 	cmd := exec.CommandContext(ctx, "ssh", r.sshChannelArgs(r.buildRemoteCommand("remote-agent"))...) //nolint:gosec // see comment above
@@ -442,17 +510,41 @@ func (r *SSHRunner) dialRemoteAgent(ctx context.Context) (io.WriteCloser, io.Rea
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	cmd.Stderr = io.Discard
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	cmd.WaitDelay = sshWaitDelay
+	ownedChannelSSH.Lock()
+	defer ownedChannelSSH.Unlock()
+	if err := ctx.Err(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		return nil, nil, nil, err
+	}
 	if err := cmd.Start(); err != nil {
 		return nil, nil, nil, err
 	}
+	logger := sessionLog
+	var closeOnce sync.Once
 	closeFn := func() {
-		_ = stdin.Close()
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		_ = cmd.Wait()
+		closeOnce.Do(func() {
+			ownedChannelSSH.Lock()
+			_ = stdin.Close()
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			delete(ownedChannelSSH.close, cmd)
+			ownedChannelSSH.Unlock()
+			// Kill only this owned SSH client. Shared ControlPersist masters are
+			// owned by SSH and expire by their configured idle timeout.
+			go func() {
+				_ = cmd.Wait()
+				if detail := strings.TrimSpace(stderr.String()); detail != "" {
+					logger.Warn("remote_channel_stderr", slog.String("remote", r.name), slog.String("stderr", detail))
+				}
+			}()
+		})
 	}
+	ownedChannelSSH.close[cmd] = closeFn
 	return stdin, stdout, closeFn, nil
 }
 
@@ -465,6 +557,9 @@ func (c *RemoteChannel) Connected() bool { return c.up.Load() }
 func (c *RemoteChannel) Close() {
 	c.mu.Lock()
 	c.closed = true
+	if c.dialCancel != nil {
+		c.dialCancel()
+	}
 	gen := c.gen
 	c.mu.Unlock()
 	c.markDownGen(gen)
@@ -497,6 +592,8 @@ func (c *RemoteChannel) ensureConnected() {
 		c.mu.Unlock()
 		return
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	c.dialCancel = cancel
 	c.dialing = true
 	c.lastAttempt = time.Now()
 	c.mu.Unlock()
@@ -507,7 +604,6 @@ func (c *RemoteChannel) ensureConnected() {
 		c.backoff = minDuration(c.backoff*2, 30*time.Second)
 		c.mu.Unlock()
 	}
-	ctx, cancel := context.WithCancel(context.Background())
 	stdin, stdout, closeFn, err := c.dial(ctx)
 	if err != nil {
 		cancel()
@@ -547,7 +643,7 @@ func (c *RemoteChannel) ensureConnected() {
 	c.gen++
 	gen := c.gen
 	c.stdin = stdin
-	c.closeFn = func() { closeFn(); cancel() }
+	c.closeFn = func() { cancel(); closeFn() }
 	c.dialing = false
 	c.backoff = 2 * time.Second
 	c.timeouts = 0
@@ -556,6 +652,35 @@ func (c *RemoteChannel) ensureConnected() {
 	c.mu.Unlock()
 	go c.readLoop(reader, gen, maxFrame)
 	go c.pingLoop(ctx, gen)
+	c.requestBareFeed(ctx, gen, helloTimeout)
+}
+
+// requestBareFeed asks the agent of transport gen for the bare feed and
+// records whether it agreed. Any failure (an old agent's refusal, a timeout,
+// a dropped link) leaves the feed as it was: listings keep coming with each
+// "changed" event and are applied as before.
+func (c *RemoteChannel) requestBareFeed(ctx context.Context, gen uint64, timeout time.Duration) {
+	fctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	_, err := c.roundTrip(fctx, remoteChannelRequest{Feed: remoteChannelFeedBare})
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err != nil {
+		sessionLog.Debug("remote_channel_feed_bare_refused", slog.String("remote", c.name), slog.String("error", err.Error()))
+		return
+	}
+	if c.gen == gen && c.up.Load() {
+		c.bare = true
+	}
+}
+
+// Bare reports whether the agent sends this channel's "changed" events
+// without listings (it acknowledged {"feed":"bare"}). A receiver then has
+// RemoteChange.HasData false for every change and fetches.
+func (c *RemoteChannel) Bare() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.bare
 }
 
 // readFrame reads one newline-terminated line, refusing to buffer more than
@@ -667,7 +792,13 @@ func (c *RemoteChannel) readLoop(r *bufio.Reader, gen uint64, maxFrame int) {
 			continue
 		}
 		if reply.Event == "pane" {
-			c.publish(RemoteChange{Remote: c.name, Pane: &RemotePaneEvent{Session: reply.Session, Content: reply.Stdout, Err: reply.Error}})
+			// The pane is drawn in the TUI preview: colours stay, every
+			// other sequence goes whole. A malformed session ID is refused.
+			if !ValidRemoteSessionID(reply.Session) {
+				sessionLog.Warn("remote_channel_pane_refused", slog.String("remote", c.name), slog.String("reason", "malformed session id"))
+				continue
+			}
+			c.publish(RemoteChange{Remote: c.name, Pane: &RemotePaneEvent{Session: reply.Session, Content: termtext.CleanKeepSGR(reply.Stdout), Err: termtext.CleanLines(reply.Error)}})
 			continue
 		}
 		if reply.ID == 0 {
@@ -758,16 +889,6 @@ func (c *RemoteChannel) changeFromReply(r remoteChannelReply) RemoteChange {
 	return ch
 }
 
-// markDown closes the current transport and fails every request in flight
-// (never written: errChannelDown, the caller execs; written: the caller
-// gets errChannelInterrupted); the next ensureConnected redials.
-func (c *RemoteChannel) markDown() {
-	c.mu.Lock()
-	gen := c.gen
-	c.mu.Unlock()
-	c.markDownGen(gen)
-}
-
 // markDownGen is markDown for one specific transport: a no-op when a newer
 // one has been dialled since.
 func (c *RemoteChannel) markDownGen(gen uint64) {
@@ -777,12 +898,11 @@ func (c *RemoteChannel) markDownGen(gen uint64) {
 		return
 	}
 	c.up.Store(false)
-	if c.closeFn != nil {
-		c.closeFn()
-		c.closeFn = nil
-	}
+	closeFn := c.closeFn
+	c.closeFn = nil
 	c.stdin = nil
 	c.watching = ""
+	c.bare = false
 	c.timeouts = 0
 	pending := c.pending
 	c.pending = map[int64]chan remoteChannelReply{}
@@ -790,18 +910,37 @@ func (c *RemoteChannel) markDownGen(gen uint64) {
 	for _, ch := range pending {
 		ch <- remoteChannelReply{Code: -1, Error: errChannelInterrupted.Error()}
 	}
+	// Terminate the owned process before returning to shutdown. The transport
+	// close callback must reap asynchronously so cancellation stays prompt.
+	if closeFn != nil {
+		closeFn()
+	}
 }
 
 // Request runs args on the remote over the channel. It returns the command's
 // stdout, or an error that names the exit status and stderr (the same shape
 // SSHRunner.run produces), errChannelDown when the transport failed before
 // the request went out, or errChannelInterrupted when it failed afterwards.
+//
+// On a non-zero exit the command's stdout is returned with the error: a
+// --json verb that refuses (switch-preview) or fails (switch) answers there.
 func (c *RemoteChannel) Request(ctx context.Context, args []string) ([]byte, error) {
+	stdout, _, err := c.RequestWithStderr(ctx, args)
+	return stdout, err
+}
+
+// RequestWithStderr is Request plus the agent's stderr for the call, for
+// callers that need out-of-band data the agent appends there (#2331: the
+// list-stats line a `list --json --stats` request answers with).
+func (c *RemoteChannel) RequestWithStderr(ctx context.Context, args []string) ([]byte, []byte, error) {
 	r, err := c.roundTrip(ctx, remoteChannelRequest{Args: args})
 	if err != nil {
-		return nil, err
+		if r.Stdout == "" {
+			return nil, nil, err
+		}
+		return []byte(r.Stdout), []byte(r.Stderr), err
 	}
-	return []byte(r.Stdout), nil
+	return []byte(r.Stdout), []byte(r.Stderr), nil
 }
 
 // Watching returns the session whose pane the remote is pushing over this
@@ -895,11 +1034,15 @@ func (c *RemoteChannel) roundTrip(ctx context.Context, req remoteChannelRequest)
 
 	req.ID = id
 	line, _ := json.Marshal(req)
-	if n, err := stdin.Write(append(line, '\n')); err != nil {
+	n, err := writeChannelWithin(ctx, stdin, append(line, '\n'))
+	if err != nil {
 		c.mu.Lock()
 		delete(c.pending, id)
 		c.mu.Unlock()
 		c.markDownGen(gen)
+		if ctx.Err() != nil {
+			return remoteChannelReply{}, ctx.Err()
+		}
 		if n > 0 {
 			// Part of the line may have reached the agent; it cannot have
 			// been executed without the newline, but be conservative.
@@ -915,14 +1058,14 @@ func (c *RemoteChannel) roundTrip(ctx context.Context, req remoteChannelRequest)
 		}
 		c.noteReplyStamp(req.Args, r.Stamp)
 		if r.Error != "" {
-			return r, fmt.Errorf("ssh command failed: %s", r.Error)
+			return r, fmt.Errorf("ssh command failed: %s", termtext.CleanLines(r.Error))
 		}
 		if r.Code != 0 {
 			detail := r.Stderr
 			if strings.TrimSpace(detail) == "" {
 				detail = strings.TrimSpace(r.Stdout)
 			}
-			return r, fmt.Errorf("ssh command failed: exit status %d: %s", r.Code, detail)
+			return r, fmt.Errorf("ssh command failed: exit status %d: %s", r.Code, termtext.CleanLines(detail))
 		}
 		return r, nil
 	case <-ctx.Done():
@@ -931,7 +1074,14 @@ func (c *RemoteChannel) roundTrip(ctx context.Context, req remoteChannelRequest)
 		// request slot) on the remote after its caller gave up. Best
 		// effort: a failed write means the transport is going anyway.
 		cancelLine, _ := json.Marshal(remoteChannelRequest{ID: id, Cancel: true})
-		_, _ = stdin.Write(append(cancelLine, '\n'))
+		go func() {
+			// The request is already canceled; give its cancel frame a bounded budget.
+			cancelCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sshWaitDelay)
+			defer cancel()
+			if _, err := writeChannelWithin(cancelCtx, stdin, append(cancelLine, '\n')); err != nil {
+				c.markDownGen(gen)
+			}
+		}()
 		c.mu.Lock()
 		delete(c.pending, id)
 		drop := false
@@ -953,4 +1103,24 @@ func minDuration(a, b time.Duration) time.Duration {
 		return a
 	}
 	return b
+}
+
+// Writes can block on a full SSH pipe just as reads can. The caller tears
+// down the transport on timeout, releasing the writer goroutine.
+func writeChannelWithin(ctx context.Context, w io.Writer, p []byte) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	type result struct {
+		n   int
+		err error
+	}
+	done := make(chan result, 1)
+	go func() { n, err := w.Write(p); done <- result{n, err} }()
+	select {
+	case r := <-done:
+		return r.n, r.err
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
 }

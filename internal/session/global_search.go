@@ -18,7 +18,8 @@ import (
 
 	"github.com/asheshgoplani/agent-deck/internal/logging"
 	"github.com/fsnotify/fsnotify"
-	"github.com/sahilm/fuzzy"
+
+	"github.com/asheshgoplani/agent-deck/internal/fswatch"
 	"golang.org/x/time/rate"
 )
 
@@ -34,9 +35,6 @@ const (
 
 // TierThresholdInstant is the max size for instant tier (100MB)
 const TierThresholdInstant = 100 * 1024 * 1024
-
-// TierThresholdBalanced is the max size for balanced tier (500MB)
-const TierThresholdBalanced = 500 * 1024 * 1024
 
 // SearchEntry represents a searchable Claude session
 type SearchEntry struct {
@@ -444,18 +442,6 @@ func DetectTier(totalSize int64) SearchTier {
 	return TierBalanced
 }
 
-// TierName returns a human-readable name for the tier
-func TierName(tier SearchTier) string {
-	switch tier {
-	case TierInstant:
-		return "instant"
-	case TierBalanced:
-		return "balanced"
-	default:
-		return "unknown"
-	}
-}
-
 // SearchResult represents a search result with match info
 type SearchResult struct {
 	Entry   *SearchEntry
@@ -472,13 +458,17 @@ type GlobalSearchIndex struct {
 
 	// Index data (protected by atomic pointer for lock-free reads)
 	entries atomic.Pointer[[]SearchEntry]
+	// writeMu serializes every Load-copy-Store of entries so concurrent
+	// writers (initialLoad, per-file updateFile, eviction, Close) do not
+	// overwrite each other's changes.
+	writeMu sync.Mutex
 
 	// File tracking for incremental updates
 	fileTrackers map[string]*FileTracker
 	trackerMu    sync.RWMutex
 
 	// File watcher
-	watcher *fsnotify.Watcher
+	watcher *fswatch.Watcher
 
 	// Rate limiter for background indexing
 	limiter *rate.Limiter
@@ -572,8 +562,10 @@ func NewGlobalSearchIndex(claudeDir string, config GlobalSearchSettings) (*Globa
 		idx.tier = DetectTier(totalSize)
 	}
 
-	// Start file watcher
-	watcher, err := fsnotify.NewWatcher()
+	// Start file watcher. Claude appends to its .jsonl transcripts in place,
+	// which leaves the directory mtime alone: the poller must stat every
+	// entry each poll instead of skipping an unchanged directory.
+	watcher, err := fswatch.NewWatcherWithOptions(fswatch.Options{InPlaceWrites: true})
 	if err != nil {
 		cancel()
 		return nil, err
@@ -649,6 +641,9 @@ func measureDataSize(projectsDir string, recentDays int) (int64, error) {
 // initialLoad loads all session files on startup
 func (idx *GlobalSearchIndex) initialLoad() {
 	defer idx.wg.Done()
+	// Hold writeMu for the whole walk: the trackers it writes and the entries
+	// it publishes must change together, so updateFile calls wait until then.
+	idx.writeMu.Lock()
 
 	projectsDir := filepath.Join(idx.claudeDir, "projects")
 	cutoff := time.Time{}
@@ -741,14 +736,29 @@ func (idx *GlobalSearchIndex) initialLoad() {
 		return nil
 	})
 
-	// Store entries and mark loading complete
+	// Keep entries updateFile stored before the walk took writeMu for files
+	// the walk did not index; for walked files the walk's full read is newer.
+	if cur := idx.entries.Load(); cur != nil && len(*cur) > 0 {
+		walked := make(map[string]bool, len(entries))
+		for i := range entries {
+			walked[entries[i].FilePath] = true
+		}
+		for _, e := range *cur {
+			if !walked[e.FilePath] {
+				entries = append(entries, e)
+			} else if e.hasContent() {
+				idx.currentMemoryBytes.Add(-e.content.Size())
+			}
+		}
+	}
 	idx.entries.Store(&entries)
-	idx.loading.Store(false)
 
 	// Evict oldest entries if over memory limit
 	if idx.currentMemoryBytes.Load() > idx.memoryLimitBytes {
 		idx.evictOldestEntries()
 	}
+	idx.writeMu.Unlock()
+	idx.loading.Store(false)
 }
 
 // isUUIDFileName checks if filename matches UUID pattern
@@ -815,6 +825,15 @@ func (idx *GlobalSearchIndex) watcherLoop() {
 func (idx *GlobalSearchIndex) updateFile(path string) {
 	if !isUUIDFileName(filepath.Base(path)) {
 		return
+	}
+
+	// Serialize with other writers so tracker and entries reads are not stale.
+	// The file I/O below runs under the lock because the read offset comes
+	// from the tracker; a read that blocks also delays initialLoad and Close.
+	idx.writeMu.Lock()
+	defer idx.writeMu.Unlock()
+	if idx.ctx.Err() != nil {
+		return // closed; do not repopulate released entries
 	}
 
 	info, err := os.Stat(path)
@@ -949,6 +968,7 @@ func (idx *GlobalSearchIndex) updateFile(path string) {
 // evictOldestEntries frees memory by nil-ing content on the oldest 25% of entries.
 // Evicted entries retain metadata (Summary, CWD, SessionID) so they still appear
 // in results; search just falls back to on-disk scanning for them.
+// Caller must hold writeMu.
 func (idx *GlobalSearchIndex) evictOldestEntries() {
 	entries := idx.entries.Load()
 	if entries == nil || len(*entries) == 0 {
@@ -1050,69 +1070,6 @@ func (idx *GlobalSearchIndex) Search(query string) []*SearchResult {
 	return results
 }
 
-// fuzzySearchSource implements fuzzy.Source for our entries
-type fuzzySearchSource struct {
-	entries *[]SearchEntry
-}
-
-func (s fuzzySearchSource) String(i int) string {
-	entry := &(*s.entries)[i]
-	// Use summary + first part of content for fuzzy matching
-	contentPreview := entry.ContentPreview(500)
-	if contentPreview == "" {
-		return entry.Summary
-	}
-	return entry.Summary + " " + contentPreview
-}
-
-func (s fuzzySearchSource) Len() int {
-	return len(*s.entries)
-}
-
-// FuzzySearch performs fuzzy matching with typo tolerance
-func (idx *GlobalSearchIndex) FuzzySearch(query string) []*SearchResult {
-	if query == "" {
-		return nil
-	}
-
-	entries := idx.entries.Load()
-	if entries == nil {
-		return nil
-	}
-
-	// Create fuzzy source
-	source := fuzzySearchSource{entries: entries}
-
-	// Fuzzy match
-	matches := fuzzy.FindFrom(query, source)
-
-	var results []*SearchResult
-	for _, match := range matches {
-		entry := &(*entries)[match.Index]
-		results = append(results, &SearchResult{
-			Entry:   entry,
-			Score:   match.Score,
-			Snippet: entry.GetSnippet(query, 60),
-		})
-	}
-
-	return results
-}
-
-// GetTier returns the current search tier
-func (idx *GlobalSearchIndex) GetTier() SearchTier {
-	return idx.tier
-}
-
-// EntryCount returns the number of indexed entries
-func (idx *GlobalSearchIndex) EntryCount() int {
-	entries := idx.entries.Load()
-	if entries == nil {
-		return 0
-	}
-	return len(*entries)
-}
-
 // IsLoading returns true if the index is still loading
 func (idx *GlobalSearchIndex) IsLoading() bool {
 	return idx.loading.Load()
@@ -1128,8 +1085,10 @@ func (idx *GlobalSearchIndex) Close() {
 
 	// Release all content memory
 	emptyEntries := make([]SearchEntry, 0)
+	idx.writeMu.Lock()
 	idx.entries.Store(&emptyEntries)
 	idx.currentMemoryBytes.Store(0)
+	idx.writeMu.Unlock()
 
 	// Clear file trackers
 	idx.trackerMu.Lock()

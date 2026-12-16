@@ -28,8 +28,18 @@ func (i *Instance) LaunchModelID() string {
 		}
 	case i.Tool == "gemini":
 		return strings.TrimSpace(i.GeminiModel)
+	case i.Tool == "antigravity":
+		return strings.TrimSpace(i.AntigravityLaunchModel())
 	case i.Tool == "opencode":
 		if opts := i.GetOpenCodeOptions(); opts != nil {
+			return strings.TrimSpace(opts.Model)
+		}
+	case i.Tool == "omp":
+		if opts := i.GetOMPOptions(); opts != nil {
+			return strings.TrimSpace(opts.Model)
+		}
+	case i.Tool == "kimi":
+		if opts := i.GetKimiOptions(); opts != nil {
 			return strings.TrimSpace(opts.Model)
 		}
 	case IsCodexCompatible(i.Tool):
@@ -214,4 +224,20 @@ func titleWord(s string) string {
 	runes := []rune(strings.ToLower(s))
 	runes[0] = unicode.ToUpper(runes[0])
 	return string(runes)
+}
+
+// EffectiveClaudeModel returns the model a Claude session launches with: its
+// own override, then the conductor/group model, then [claude].default_model.
+// "" means Claude Code's own default.
+func (i *Instance) EffectiveClaudeModel() string {
+	if i == nil || !IsClaudeCompatible(i.Tool) {
+		return ""
+	}
+	model := i.resolveClaudeLaunchModel(i.LaunchModelID())
+	if model == "" {
+		if cfg, _ := LoadUserConfig(); cfg != nil {
+			model = cfg.Claude.DefaultModel
+		}
+	}
+	return strings.TrimSpace(model)
 }

@@ -25,6 +25,9 @@ const (
 	CompHTTP    = "http"
 	CompWeb     = "web"
 	CompWatcher = "watcher"
+	CompUpdate  = "update"
+	CompRecall  = "recall"
+	CompAsk     = "ask"
 )
 
 // Config holds logging configuration.
@@ -131,8 +134,9 @@ func Init(cfg Config) {
 	// Ring buffer for crash dumps
 	globalRing = NewRingBuffer(cfg.RingBufferSize)
 
-	// MultiWriter: lumberjack + ring buffer
-	multi := io.MultiWriter(lumberjackW, globalRing)
+	// MultiWriter: lumberjack + ring buffer, with registered secrets
+	// (RedactSecret) replaced before either sees a record.
+	multi := redactingWriter{w: io.MultiWriter(lumberjackW, globalRing)}
 
 	// Create handler
 	handlerOpts := &slog.HandlerOptions{

@@ -12,7 +12,7 @@ import (
 func handleGeminiHooks(args []string) {
 	if len(args) == 0 {
 		printGeminiHooksUsage(os.Stderr)
-		os.Exit(1)
+		exitCLI(1)
 	}
 
 	// A help request anywhere in the argument list must print usage and exit
@@ -30,11 +30,11 @@ func handleGeminiHooks(args []string) {
 	case "uninstall":
 		handleGeminiHooksUninstall()
 	case "status":
-		handleGeminiHooksStatus()
+		runGeminiHooksStatus(hooksStatusWantsJSON(args[1:]))
 	default:
 		fmt.Fprintf(os.Stderr, "Unknown gemini-hooks subcommand: %s\n", args[0])
 		printGeminiHooksUsage(os.Stderr)
-		os.Exit(1)
+		exitCLI(1)
 	}
 }
 
@@ -46,7 +46,7 @@ func printGeminiHooksUsage(w io.Writer) {
 	fmt.Fprintln(w, "Commands:")
 	fmt.Fprintln(w, "  install      Install agent-deck Gemini hooks")
 	fmt.Fprintln(w, "  uninstall    Remove agent-deck Gemini hooks")
-	fmt.Fprintln(w, "  status       Show Gemini hooks install status")
+	fmt.Fprintln(w, "  status       Show Gemini hooks install status (--json for machine output)")
 }
 
 func handleGeminiHooksInstall() {
@@ -54,7 +54,7 @@ func handleGeminiHooksInstall() {
 	installed, err := session.InjectGeminiHooks(configDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error installing Gemini hooks: %v\n", err)
-		os.Exit(1)
+		exitCLI(1)
 	}
 	if installed {
 		fmt.Println("Gemini hooks installed successfully.")
@@ -69,7 +69,7 @@ func handleGeminiHooksUninstall() {
 	removed, err := session.RemoveGeminiHooks(configDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error removing Gemini hooks: %v\n", err)
-		os.Exit(1)
+		exitCLI(1)
 	}
 	if removed {
 		fmt.Println("Gemini hooks removed successfully.")
@@ -78,10 +78,14 @@ func handleGeminiHooksUninstall() {
 	}
 }
 
-func handleGeminiHooksStatus() {
+func runGeminiHooksStatus(asJSON bool) {
 	configDir := getGeminiConfigDirForHooks()
 	installed := session.CheckGeminiHooksInstalled(configDir)
 	configPath := filepath.Join(configDir, "settings.json")
+	if asJSON {
+		printHooksStatusJSON(hooksStatusJSON{Kind: "gemini", State: simpleHooksState(installed), Config: configPath})
+		return
+	}
 
 	if installed {
 		fmt.Println("Status: INSTALLED")

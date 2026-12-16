@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -34,6 +36,7 @@ func (s *Server) handleSessionsCollection(w http.ResponseWriter, r *http.Request
 		// even when the TUI's inotify-driven snapshot has fallen out of date.
 		// See snapshot_hook_refresh.go for the rationale.
 		refreshSnapshotHookStatuses(snapshot, s.hookStatusLoader)
+		applySnapshotAnnotations(snapshot, s.annotationLoader)
 		resp := sessionsListResponse{
 			Sessions: make([]*MenuSession, 0),
 			Groups:   make([]*MenuGroup, 0),
@@ -72,11 +75,43 @@ func (s *Server) handleSessionsCollection(w http.ResponseWriter, r *http.Request
 			writeAPIError(w, http.StatusServiceUnavailable, ErrCodeNotImplemented, "mutations not available")
 			return
 		}
-		if err := session.ValidateLaunchReasoningEffort(req.Tool, req.ReasoningEffort); err != nil {
+		if err := session.ValidateLaunchReasoningEffortForModel(req.Tool, req.ModelID, req.ReasoningEffort); err != nil {
 			writeAPIError(w, http.StatusBadRequest, ErrCodeBadRequest, err.Error())
 			return
 		}
-		sessionID, err := s.mutator.CreateSession(req.Title, req.Tool, req.ProjectPath, req.GroupPath, req.ModelID, req.ReasoningEffort)
+		if req.Tool == "kimi" && req.KimiPermissionMode != "" {
+			if err := session.ValidateKimiPermissionMode(req.KimiPermissionMode); err != nil {
+				writeAPIError(w, http.StatusBadRequest, ErrCodeBadRequest, err.Error())
+				return
+			}
+		}
+		if req.CreateDir {
+			preview, err := inspectSessionDirectory(req.ProjectPath)
+			if err != nil {
+				writeAPIError(w, http.StatusBadRequest, ErrCodeBadRequest, err.Error())
+				return
+			}
+			for _, dir := range preview.Missing {
+				if req.CreateDirPaths != nil && !slices.Contains(req.CreateDirPaths, dir) {
+					writeAPIError(w, http.StatusConflict, ErrCodeBadRequest, "directory list changed; review the folders and select Create this folder again")
+					return
+				}
+			}
+			// Create only the inspected parents. If an earlier parent disappears
+			// during creation, fail rather than recreate unlisted directories.
+			for _, dir := range preview.Missing {
+				if err := os.Mkdir(dir, 0o755); err != nil {
+					info, statErr := os.Stat(dir)
+					if !os.IsExist(err) || statErr != nil || !info.IsDir() {
+						writeAPIError(w, http.StatusBadRequest, ErrCodeBadRequest, fmt.Sprintf("failed to create directory %s: %v", dir, err))
+						return
+					}
+				}
+			}
+			// Keep the original input for the mutator's expansion. Re-expanding
+			// the resolved path would interpret literal dollars in env values.
+		}
+		sessionID, err := s.mutator.CreateSession(req.Title, req.Tool, req.ProjectPath, req.GroupPath, req.ModelID, req.ReasoningEffort, req.KimiPermissionMode)
 		if err != nil {
 			writeAPIError(w, http.StatusInternalServerError, ErrCodeInternalError, err.Error())
 			return
@@ -125,6 +160,34 @@ func (s *Server) handleSessionByAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Opened pages: GET /api/sessions/{id}/open-pages[/{pageId}], the HTTP
+	// form of `agent-deck open --list/--show` (docs/macapp-open.md).
+	if action == "open-pages" || strings.HasPrefix(action, "open-pages/") {
+		s.handleSessionOpenPages(w, r, sessionID, strings.TrimPrefix(strings.TrimPrefix(action, "open-pages"), "/"))
+		return
+	}
+
+	// Timeline sub-route: GET /api/sessions/{id}/timeline, the HTTP form
+	// of `agent-deck recall timeline <id> --json`.
+	if action == "timeline" {
+		s.handleSessionTimeline(w, r, sessionID)
+		return
+	}
+	// GET /api/sessions/{id}/timeline/stream: the SSE form of
+	// `agent-deck recall follow <id> --after <cursor|end> --jsonl`.
+	if action == "timeline/stream" {
+		s.handleSessionTimelineStream(w, r, sessionID)
+		return
+	}
+
+	// Codex approval: GET /api/sessions/{id}/input-prompt reads the prompt,
+	// POST /api/sessions/{id}/input-prompt/choice answers it as
+	// `agent-deck session approve` does.
+	if action == "input-prompt" || action == "input-prompt/choice" {
+		s.handleSessionInputPrompt(w, r, sessionID, action == "input-prompt/choice")
+		return
+	}
+
 	// Worktree sub-route: POST /api/sessions/{id}/worktree/finish
 	// (issue #1126 — closes the "Finish worktree" MISSING row in
 	// tests/web/PARITY_MATRIX.md, mirrors TUI W/shift+w + CLI
@@ -153,7 +216,7 @@ func (s *Server) handleSessionByAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := s.mutator.DeleteSession(sessionID); err != nil {
-			writeAPIError(w, http.StatusInternalServerError, ErrCodeInternalError, err.Error())
+			writeSessionMutatorError(w, err)
 			return
 		}
 		s.notifyMenuChanged()
@@ -176,7 +239,7 @@ func (s *Server) handleSessionByAction(w http.ResponseWriter, r *http.Request) {
 		switch action {
 		case "stop":
 			if err := s.mutator.StopSession(sessionID); err != nil {
-				writeAPIError(w, http.StatusInternalServerError, ErrCodeInternalError, err.Error())
+				writeSessionMutatorError(w, err)
 				return
 			}
 			s.notifyMenuChanged()
@@ -186,21 +249,21 @@ func (s *Server) handleSessionByAction(w http.ResponseWriter, r *http.Request) {
 			// the TUI Shift+D handler (closes the "Close session" MISSING
 			// row in tests/web/PARITY_MATRIX.md).
 			if err := s.mutator.CloseSession(sessionID); err != nil {
-				writeAPIError(w, http.StatusInternalServerError, ErrCodeInternalError, err.Error())
+				writeSessionMutatorError(w, err)
 				return
 			}
 			s.notifyMenuChanged()
 			writeJSON(w, http.StatusOK, SessionActionResponse{SessionID: sessionID})
 		case "start":
 			if err := s.mutator.StartSession(sessionID); err != nil {
-				writeAPIError(w, http.StatusInternalServerError, ErrCodeInternalError, err.Error())
+				writeSessionMutatorError(w, err)
 				return
 			}
 			s.notifyMenuChanged()
 			writeJSON(w, http.StatusOK, SessionActionResponse{SessionID: sessionID})
 		case "restart":
 			if err := s.mutator.RestartSession(sessionID); err != nil {
-				writeAPIError(w, http.StatusInternalServerError, ErrCodeInternalError, err.Error())
+				writeSessionMutatorError(w, err)
 				return
 			}
 			s.notifyMenuChanged()
@@ -208,13 +271,19 @@ func (s *Server) handleSessionByAction(w http.ResponseWriter, r *http.Request) {
 		case "fork":
 			newID, err := s.mutator.ForkSession(sessionID)
 			if err != nil {
-				writeAPIError(w, http.StatusInternalServerError, ErrCodeInternalError, err.Error())
+				writeSessionMutatorError(w, err)
 				return
 			}
 			s.notifyMenuChanged()
 			writeJSON(w, http.StatusOK, SessionActionResponse{SessionID: newID})
 		case "archive":
 			if err := s.mutator.ArchiveSession(sessionID); err != nil {
+				// Archiving an archived session is the caller's mistake, as
+				// on the CLI ("is already archived") and as unarchive below.
+				if strings.Contains(err.Error(), "already archived") {
+					writeAPIError(w, http.StatusBadRequest, ErrCodeBadRequest, err.Error())
+					return
+				}
 				if strings.Contains(err.Error(), "not found") {
 					writeAPIError(w, http.StatusNotFound, ErrCodeNotFound, err.Error())
 					return
@@ -224,6 +293,10 @@ func (s *Server) handleSessionByAction(w http.ResponseWriter, r *http.Request) {
 			}
 			s.notifyMenuChanged()
 			writeJSON(w, http.StatusOK, SessionActionResponse{SessionID: sessionID})
+		case "acknowledge":
+			s.handleSessionAcknowledge(w, sessionID)
+		case "move":
+			s.handleSessionMove(w, r, sessionID)
 		case "unarchive":
 			if err := s.mutator.UnarchiveSession(sessionID); err != nil {
 				if strings.Contains(err.Error(), "not found") {
@@ -331,7 +404,12 @@ func (s *Server) handleSessionPatch(w http.ResponseWriter, r *http.Request, sess
 		// session.MutationError signals client-side bad input; "not found"
 		// signals an unknown id. Everything else is a 500.
 		var mutErr *session.MutationError
+		var titleErr *session.TitleConflictError
 		switch {
+		case errors.As(err, &titleErr):
+			// The title is taken at this session's location: the refusal
+			// `agent-deck rename` gives, with its ALREADY_EXISTS code.
+			writeAPIError(w, http.StatusConflict, ErrCodeAlreadyExists, err.Error())
 		case errors.As(err, &mutErr):
 			writeAPIError(w, http.StatusBadRequest, ErrCodeBadRequest, err.Error())
 		case strings.HasPrefix(err.Error(), "session not found"):
@@ -350,6 +428,50 @@ func (s *Server) handleSessionPatch(w http.ResponseWriter, r *http.Request, sess
 		UpdatedFields:   changed,
 		RestartRequired: restartRequired,
 	})
+}
+
+// handleSessionMove is POST /api/sessions/{id}/move (#2368): the web side of
+// the TUI's M and `agent-deck group move`. Mutation gates, rate limit and the
+// nil-mutator check have already run in handleSessionByAction.
+func (s *Server) handleSessionMove(w http.ResponseWriter, r *http.Request, sessionID string) {
+	var req MoveSessionRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, ErrCodeBadRequest, "invalid request body")
+		return
+	}
+	movedTo, restartRequired, err := s.mutator.MoveSessionToGroup(sessionID, strings.TrimSpace(req.GroupPath))
+	if err != nil {
+		if errors.Is(err, ErrSessionNotFound) {
+			writeAPIError(w, http.StatusNotFound, ErrCodeNotFound, err.Error())
+			return
+		}
+		writeAPIError(w, http.StatusInternalServerError, ErrCodeInternalError, err.Error())
+		return
+	}
+	s.notifyMenuChanged()
+	writeJSON(w, http.StatusOK, MoveSessionResponse{
+		SessionID:       sessionID,
+		GroupPath:       movedTo,
+		RestartRequired: restartRequired,
+	})
+}
+
+// isSessionNotFound reports whether a mutator error means the session id in
+// the route resolves to no session.
+func isSessionNotFound(err error) bool {
+	return errors.Is(err, ErrSessionNotFound) || strings.HasPrefix(err.Error(), "session not found")
+}
+
+// writeSessionMutatorError is the one answer for a failed session action: an
+// unknown session id is 404 NOT_FOUND on every route (stop, close, start,
+// restart, fork and delete used to answer 500 where archive, unarchive, move
+// and PATCH answered 404); anything else is a 500.
+func writeSessionMutatorError(w http.ResponseWriter, err error) {
+	if isSessionNotFound(err) {
+		writeAPIError(w, http.StatusNotFound, ErrCodeNotFound, err.Error())
+		return
+	}
+	writeAPIError(w, http.StatusInternalServerError, ErrCodeInternalError, err.Error())
 }
 
 // updatesFromRequest maps the typed request struct to the field/value pairs
@@ -408,6 +530,7 @@ func (s *Server) handleArchivedSessions(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	refreshSnapshotHookStatuses(snapshot, s.hookStatusLoader)
+	applySnapshotAnnotations(snapshot, s.annotationLoader)
 	resp := archivedSessionsResponse{
 		Sessions: make([]*MenuSession, 0),
 		Profile:  snapshot.Profile,

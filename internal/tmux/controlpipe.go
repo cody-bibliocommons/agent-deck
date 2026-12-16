@@ -2,6 +2,7 @@ package tmux
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -54,6 +55,11 @@ type ControlPipe struct {
 
 	// Event channel: fires when a window is added or closed
 	windowEvents chan struct{}
+
+	// Event channel: fires when a client attaches to, switches or detaches
+	// from a session on the server, this pipe's own attach included
+	// (latest_viewer.go)
+	clientEvents chan struct{}
 
 	// Command/response serialization
 	cmdMu      sync.Mutex
@@ -149,7 +155,7 @@ func newControlPipeOnce(sessionName, socketName string) (*ControlPipe, error) {
 		return nil, fmt.Errorf("stdout pipe: %w", err)
 	}
 
-	if err := cmd.Start(); err != nil {
+	if err := commandStart(cmd); err != nil {
 		stdin.Close()
 		return nil, fmt.Errorf("start tmux -C: %w", err)
 	}
@@ -163,6 +169,7 @@ func newControlPipeOnce(sessionName, socketName string) (*ControlPipe, error) {
 		stdout:       stdout,
 		outputEvents: make(chan struct{}, 64),
 		windowEvents: make(chan struct{}, 8),
+		clientEvents: make(chan struct{}, 1),
 		responseCh:   make(chan commandResponse, 1),
 		ready:        make(chan struct{}),
 		alive:        true,
@@ -249,6 +256,15 @@ func (cp *ControlPipe) reader() {
 				case cp.windowEvents <- struct{}{}:
 				default:
 				}
+			} else if strings.HasPrefix(raw, "%client-detached ") ||
+				strings.HasPrefix(raw, "%client-session-changed ") ||
+				strings.HasPrefix(raw, "%session-changed ") {
+				// A client came or went: the window's latest slot may now
+				// be held by a control client (latest_viewer.go)
+				select {
+				case cp.clientEvents <- struct{}{}:
+				default:
+				}
 			} else if strings.HasPrefix(raw, "%begin ") {
 				inCapture = true
 				lines = lines[:0]
@@ -269,23 +285,14 @@ func (cp *ControlPipe) reader() {
 				}
 			} else if strings.HasPrefix(raw, "%error ") {
 				inCapture = false
+				errMsg := controlErrorText(raw, lines)
 				if !isReady {
 					// Handshake got an error (typically "can't find session").
 					// Record the error so NewControlPipe can detect non-existent sessions.
-					parts := strings.Fields(raw)
-					if len(parts) > 3 {
-						cp.handshakeErr = fmt.Errorf("%s", strings.Join(parts[3:], " "))
-					} else {
-						cp.handshakeErr = fmt.Errorf("handshake error: %s", raw)
-					}
+					cp.handshakeErr = errors.New(errMsg)
 					isReady = true
 					cp.readyOnce.Do(func() { close(cp.ready) })
 					continue
-				}
-				errMsg := raw
-				parts := strings.Fields(raw)
-				if len(parts) > 3 {
-					errMsg = strings.Join(parts[3:], " ")
 				}
 				select {
 				case cp.responseCh <- commandResponse{err: fmt.Errorf("tmux error: %s", errMsg)}:
@@ -307,6 +314,15 @@ func (cp *ControlPipe) reader() {
 	if err := scanner.Err(); err != nil {
 		pipeLog.Debug("pipe_scanner_error", slog.String("session", cp.sessionName), slog.String("error", err.Error()))
 	}
+}
+
+// controlErrorText returns tmux's own message: control mode sends it as the
+// guarded lines, and the %error line carries only time, number and flags.
+func controlErrorText(raw string, lines []string) string {
+	if msg := strings.TrimSpace(strings.Join(lines, "\n")); msg != "" {
+		return msg
+	}
+	return raw
 }
 
 // SendCommand sends a command through the control mode pipe and waits for the response.
@@ -376,6 +392,12 @@ func (cp *ControlPipe) OutputEvents() <-chan struct{} {
 // WindowEvents returns a channel that fires when a window is added or closed.
 func (cp *ControlPipe) WindowEvents() <-chan struct{} {
 	return cp.windowEvents
+}
+
+// ClientEvents returns a channel that fires when a client attaches to,
+// switches or detaches from a session on the server. Bursts are coalesced.
+func (cp *ControlPipe) ClientEvents() <-chan struct{} {
+	return cp.clientEvents
 }
 
 // LastOutputTime returns the time of the most recent %output event.

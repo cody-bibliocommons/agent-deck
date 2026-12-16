@@ -5,6 +5,8 @@ import (
 	"sort"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/asheshgoplani/agent-deck/internal/session"
 )
 
 // hintCharacters defines the character set for jump hints.
@@ -83,7 +85,9 @@ func matchJumpHint(hints []string, buffer string) jumpMatchResult {
 	return jumpMatchResult{matched: false, index: -1, isPrefix: false}
 }
 
-var ansiRegex = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
+// ansiRegex matches CSI sequences, including private-mode ones such as the
+// per-row DECAWM toggles clampViewToViewport emits (\x1b[?7l / \x1b[?7h).
+var ansiRegex = regexp.MustCompile(`\x1b\[[0-9;?]*[a-zA-Z]`)
 
 func stripAnsi(s string) string {
 	return ansiRegex.ReplaceAllString(s, "")
@@ -140,16 +144,14 @@ func replaceVisibleRange(s string, start, n int, replacement string) string {
 	return s[:startByte] + replacement + s[endByte:]
 }
 
-// findNameOffset returns the visible character offset where 'name' starts in the
-// ANSI-stripped version of s. Returns 0 if not found.
-func findNameOffset(s string, name string) int {
-	if name == "" {
-		return 0
+// jumpTargetIdentities lists, in hint order, the rows the jump hints point
+// at: every row except dividers, as selectableItemIndices counts them.
+func jumpTargetIdentities(items []session.Item) []selectedItemIdentity {
+	targets := make([]selectedItemIdentity, 0, len(items))
+	for _, item := range items {
+		if item.Type != session.ItemTypeDivider {
+			targets = append(targets, identityForItem(item))
+		}
 	}
-	stripped := stripAnsi(s)
-	idx := strings.Index(stripped, name)
-	if idx < 0 {
-		return 0
-	}
-	return utf8.RuneCountInString(stripped[:idx])
+	return targets
 }
